@@ -18,6 +18,7 @@ from django.utils import timezone
 import numpy as np
 from django.core.files.base import ContentFile, File
 from diabaApp.payment_gateway import APIDTSClient
+from diabaApp.apis.wallet_views import get_all_currency_rates, convert_to_usd
 from weasyprint import HTML
 from decimal import Decimal
 from firebase_admin import messaging
@@ -516,7 +517,13 @@ def initiate_bictorys_payment(request):
             )
  
         amount = python_data.get("amount")
-        currency = python_data.get("currency")
+        currency = (
+            python_data.get("currency")
+            or python_data.get("currencyCode")
+            or python_data.get("currency_code")
+            or "XOF"
+        )
+        currency = str(currency).strip().upper()
         
         if amount is None:
  
@@ -840,7 +847,7 @@ def initiate_bictorys_payment(request):
  
                 tax_price="0",
  
-                currency="XOF",
+                currency=currency,
  
                 status="PENDING"
             )
@@ -860,7 +867,7 @@ def initiate_bictorys_payment(request):
                 "bictorys_transaction_id":charge_id,
                 "payment_url":payment_url,
                 "amount":amount,
-                "currency":"XOF",
+                "currency":currency,
                 "is_web_view":is_web_view,
                 "status":"PENDING"
             }),
@@ -2240,6 +2247,14 @@ def initiate_bictorys_payment_for_inquiry(request):
         setting = models.InquirySetting.objects.all().first()
         is_free_inquiry = setting.free_inquiry if setting else False
         configured_price = float(setting.inquiry_price) if (setting and setting.inquiry_price is not None) else 0.0
+        setting_currency = (setting.inquiry_currency if (setting and setting.inquiry_currency) else "XOF").strip().upper()
+
+        req_currency = (
+            python_data.get("currency")
+            or python_data.get("currencyCode")
+            or python_data.get("currency_code")
+        )
+        currency = str(req_currency).strip().upper() if req_currency else setting_currency
 
         if is_free_inquiry or configured_price <= 0:
             return HttpResponse(
@@ -2250,7 +2265,7 @@ def initiate_bictorys_payment_for_inquiry(request):
                     "is_free_inquiry": True,
                     "message": "Inquiry is currently free. No payment required.",
                     "amount": 0,
-                    "currency": setting.inquiry_currency if (setting and setting.inquiry_currency) else "XOF"
+                    "currency": currency
                 }),
                 content_type="application/json",
                 status=200
@@ -2258,7 +2273,12 @@ def initiate_bictorys_payment_for_inquiry(request):
 
         amount = python_data.get("amount")
         if amount is None or str(amount).strip() == "":
-            amount = configured_price
+            if configured_price > 0 and currency != setting_currency:
+                rates = get_all_currency_rates()
+                usd_val = convert_to_usd(configured_price, setting_currency, rates)
+                amount = round(usd_val, 2) if currency == "USD" else round(usd_val * rates.get(currency, 1.0), 2)
+            else:
+                amount = configured_price
 
         if amount is None:
             return HttpResponse(
@@ -2373,7 +2393,7 @@ def initiate_bictorys_payment_for_inquiry(request):
             "amount": amount,
             # "amount": 10,
  
-            "currency": "XOF",
+            "currency": currency,
  
             "country": country,
  
@@ -2579,7 +2599,7 @@ def initiate_bictorys_payment_for_inquiry(request):
  
                 tax_price="0",
  
-                currency="XOF",
+                currency=currency,
  
                 status="PENDING"
             )
@@ -2613,7 +2633,7 @@ def initiate_bictorys_payment_for_inquiry(request):
                     amount,
  
                 "currency":
-                    "XOF",
+                    currency,
 
                 "is_web_view":is_web_view,
 
@@ -2726,7 +2746,13 @@ def initiate_stripe_payment(request):
         # -----------------------------------------
 
         amount = python_data.get("amount")
-        currency = python_data.get("currency")
+        currency = (
+            python_data.get("currency")
+            or python_data.get("currencyCode")
+            or python_data.get("currency_code")
+            or "XOF"
+        )
+        currency = str(currency).strip().upper()
 
         # -----------------------------------------
         # Validate amount
