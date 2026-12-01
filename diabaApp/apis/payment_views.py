@@ -2271,14 +2271,16 @@ def initiate_bictorys_payment_for_inquiry(request):
                 status=200
             )
 
-        amount = python_data.get("amount")
-        if amount is None or str(amount).strip() == "":
-            if configured_price > 0 and currency != setting_currency:
-                rates = get_all_currency_rates()
+        # Always take the exact price from InquirySetting table
+        rates = get_all_currency_rates()
+        if configured_price > 0:
+            if currency != setting_currency:
                 usd_val = convert_to_usd(configured_price, setting_currency, rates)
                 amount = round(usd_val, 2) if currency == "USD" else round(usd_val * rates.get(currency, 1.0), 2)
             else:
                 amount = configured_price
+        else:
+            amount = python_data.get("amount")
 
         if amount is None:
             return HttpResponse(

@@ -479,16 +479,18 @@ def vendor_revenue(request):
         total_order_data = models.VendorOrderDetail.objects.filter(vendor = vendor)
         total_variants = models.VendorProductPrice.objects.filter(vendor = vendor).count()
 
-        total_revenue = 0
+        total_revenue = 0.0
         for order in total_order_data:
             get_vendor_variant = models.VendorProductPrice.objects.filter(variant = order.variant.variant.id, vendor = vendor).first()
-            total_revenue += int(int(get_vendor_variant.price) * int(order.variant.quantity))
+            if get_vendor_variant and get_vendor_variant.price not in [None, '', 'null']:
+                total_revenue += float(str(get_vendor_variant.price).replace(',', '').strip()) * int(order.variant.quantity)
+        total_revenue = round(total_revenue, 2)
         
         amount_data = list(models.VendorPaymentTracker.objects.filter(vendor = vendor, payment_type="Pay").values_list('amount', flat=True))
         # total_order_data = models.VendorPaymentTracker.objects.filter(vendor = vendor, payment_type="Pay").count()
         # total_revenue = int(sum(amount_data))
 
-        average_order_value = round(total_revenue / total_orders_count) if total_orders_count > 0 else 0
+        average_order_value = round(total_revenue / total_orders_count, 2) if total_orders_count > 0 else 0
 
         pending_order_count =  models.VendorOrderDetail.objects.filter(vendor = vendor, variant__vendor_status = "pending").count()
 

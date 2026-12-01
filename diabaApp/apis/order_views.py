@@ -1661,12 +1661,14 @@ def vendor_order_assign(request):
             )
             create_order.save()
 
-            vendor_price = int(models.VendorProductPrice.objects.filter(vendor = vendor, variant = create_order.variant.variant).first().price)
-            total_vendor_price = vendor_price * int(create_order.variant.quantity)
+            vendor_price_obj = models.VendorProductPrice.objects.filter(vendor = vendor, variant = create_order.variant.variant).first()
+            raw_vendor_price = vendor_price_obj.price if (vendor_price_obj and vendor_price_obj.price not in [None, '', 'null']) else 0
+            vendor_price = float(str(raw_vendor_price).replace(',', '').strip())
+            total_vendor_price = round(vendor_price * int(create_order.variant.quantity), 2)
 
             get_product_order_detail = models.ProductOrderDetail.objects.get(id = variant)
-            get_product_order_detail.vendor_price = vendor_price
-            get_product_order_detail.total_vendor_price = total_vendor_price
+            get_product_order_detail.vendor_price = int(round(vendor_price))
+            get_product_order_detail.total_vendor_price = int(round(total_vendor_price))
             get_product_order_detail.save()
 
             # product_update = models.ProductOrderDetail.objects.get(id = variant)
@@ -1703,7 +1705,7 @@ def vendor_order_assign(request):
             vendor_mobile = vendor_detail.phone_number
             payment_type = "Pay"
             # currency = "CFA"
-            amount = Decimal(str(float(get_vendor_variant.price) * int(create_order.variant.quantity)))
+            amount = Decimal(str(round(float(get_vendor_variant.price) * int(create_order.variant.quantity), 2))) if (get_vendor_variant and get_vendor_variant.price not in [None, '', 'null']) else Decimal('0.00')
             remaining_amount = amount if previous_remaining_amount is None else previous_remaining_amount + amount
             description = remarks
 
@@ -1714,12 +1716,12 @@ def vendor_order_assign(request):
                 vendor_email = vendor_email,
                 vendor_mobile = vendor_mobile,
                 payment_type = payment_type,
-                currency = "XOF",
+                currency = "USD",
                 amount = amount,
                 remaining_amount = remaining_amount,
                 description = description,
                 created_at = datetime.now(),
-            ).save()
+            )
             
             
             
