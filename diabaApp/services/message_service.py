@@ -1,3 +1,4 @@
+import asyncio
 from django.utils import timezone
 from diabaApp.chatDBoperation.queries import create_message, update_room, get_user_details,get_message_detail
 
@@ -58,7 +59,9 @@ async def send_notification_to_customer(send_by,userID,message_body,room):
     if send_by in ["admin","Admin","agent","Agent"]: 
         get_user = await get_user_details(userID)
 
-        FCMToken = get_user["FCMToken"]
+        FCMToken = get_user.get("FCMToken")
+        if not FCMToken:
+            return
 
         print(" Sending FCM notification to user with token:", FCMToken)
 
@@ -67,17 +70,17 @@ async def send_notification_to_customer(send_by,userID,message_body,room):
             message = messaging.Message(
             notification=messaging.Notification(
                     title = notification_title,
-                    body = message_body,
+                    body = message_body if message_body else "New message",
                 ),
                 data={
-                "room": room,
+                "room": str(room or ""),
                 "notification_type": "support",
-                "sender": send_by
+                "sender": str(send_by)
             },
                 token=FCMToken
             )
             try:
-                response = messaging.send(message)
+                response = await asyncio.to_thread(messaging.send, message)
 
                 print("Notification Sent Successfully")
 

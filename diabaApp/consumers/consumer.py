@@ -1,3 +1,4 @@
+import asyncio
 import socketio
 from diabaApp.models import ChatRoom, ChatConversion
 from django.utils import timezone
@@ -289,7 +290,7 @@ async def send_message(sid, data):
             "product_id": data.get("product_id"),
         })
 
-        room = data.get("room")
+        room = data.get("room") or roomID
         sender = data.get("sender")        
 
         message = msg.message
@@ -301,175 +302,114 @@ async def send_message(sid, data):
         product_id = msg.product_id
         create_at = str(msg.create_at)
 
+        # Fetch agent & user details concurrently instead of sequential roundtrips
+        async def _empty_agent():
+            return {"name": None, "email": None, "mobileNumber": None, "agent_type": None}
 
-        admin_agent_data = await get_admin_agent_detail(msg.chat_agent_id)
-        user_detail = await get_user_data(room)
+        agent_coro = get_admin_agent_detail(chat_agent_id) if chat_agent_id else _empty_agent()
+        user_coro = get_user_details(userID)
+        admin_agent_data, user_detail = await asyncio.gather(agent_coro, user_coro)
+
         user_mobileNumber = user_detail["mobileNumber"]
         user_countryCode = user_detail["countryCode"]
         user_name = user_detail["name"]
         user_email = user_detail["email"]
 
         if send_by in ["user","User"]:
-            user_data = await get_user_details(msg.user_id)
-
-            sender_name = user_data["name"]
-            sender_email = user_data["email"]
-            user_mobileNumber = user_data["mobileNumber"]
-            user_countryCode = user_data["countryCode"]
+            sender_name = user_name
+            sender_email = user_email
         elif send_by in ["agent","Agent"]:
             sender_name = admin_agent_data["name"]
             sender_email = admin_agent_data["email"]
-
         else:
             sender_name = "admin"
             sender_email = "admin"
 
-    
-      
-        # agent_type = msg.chat_agent.agent_type
-        agent_id = msg.chat_agent_id
+        agent_id = chat_agent_id
         name = admin_agent_data["name"]
         email = admin_agent_data["email"]
         mobileNumber = admin_agent_data["mobileNumber"]
         agent_type = admin_agent_data["agent_type"]
-    
-        await sio.emit("receive_message", {
-            "id": msg.id,
-            "room":room,
-            "sender":sender,
+        send_time_str = timezone.now().strftime('%Y-%m-%d %H:%M:%S')
 
+        base_payload = {
+            "id": msg.id,
+            "room": room,
+            "sender": sender,
             "message": message,
             "message_type": message_type,
             "send_by": send_by,
             "agent_name": name,
-
-            #  FILE RETURN
             "file": file,
             "file_type": file_type,
-
-            #  PRODUCT RETURN
             "product_id": product_id,
-
-            "send_time": timezone.now().strftime('%Y-%m-%d %H:%M:%S'),
+            "send_time": send_time_str,
             "created_at": create_at,
-        }, room=data["room"])
+        }
 
-        print("")
+        emit_tasks = [
+            sio.emit("receive_message", base_payload, room=room),
+            sio.emit("receive_message", base_payload, room="admins"),
+        ]
+        if agent_id:
+            agent_payload = dict(base_payload)
+            agent_payload["agent_name"] = chat_agent_id
+            emit_tasks.append(sio.emit("receive_message", agent_payload, room=f"agent_{agent_id}"))
 
-        await sio.emit("receive_message", {
-            "id": msg.id,
-            "room":room,
-            "sender":sender,
+        await asyncio.gather(*emit_tasks)
 
-            "message": message,
-            "message_type": message_type,
-            "send_by": send_by,
-            "agent_name": name,
+        async def _post_message_tasks():
+            try:
+                unseen_message_count = await unseen_message(room_obj.id)
+                print("unseen_message_count", unseen_message_count)
 
-            #  FILE RETURN
-            "file": file,
-            "file_type": file_type,
+                update_payload_admins = {
+                    "room": room,
+                    "last_message": message if message else "📎 File",
+                    "new_room": created,
+                    'last_sender': sender,
+                    'sender_name': sender_name,
+                    'id': room_obj.id,
+                    'user_name': user_name,
+                    'user_email': user_email,
+                    'user_country_code': user_countryCode,
+                    'user_mobile_number': user_mobileNumber,
+                    'last_message_detail': {
+                        'message': message if message else "📎 File",
+                        'send_by': send_by
+                    },
+                    'agent_detail': {
+                        'agent_type': agent_type,
+                        'id': agent_id,
+                        'name': name,
+                        'email': email,
+                        'mobileNumber': mobileNumber,
+                    },
+                    'is_resolved': room_obj.is_resolved,
+                    'last_message_send_date': msg.create_at.strftime('%Y-%m-%d %H:%M:%S'),
+                    'unseen_count': unseen_message_count,
+                    'is_online': room_obj.user_id in active_users,
+                }
+                post_emits = [
+                    sio.emit("update_user_list", update_payload_admins, room="admins")
+                ]
+                if agent_id:
+                    update_payload_agent = dict(update_payload_admins)
+                    update_payload_agent.pop('user_country_code', None)
+                    update_payload_agent.pop('user_mobile_number', None)
+                    post_emits.append(
+                        sio.emit("update_user_list", update_payload_agent, room=f"agent_{agent_id}")
+                    )
+                await asyncio.gather(*post_emits)
 
-            #  PRODUCT RETURN
-            "product_id": product_id,
+                # SEND NOTIFICATION asynchronously so it never blocks the event loop
+                if send_by not in ["user", "User"]:
+                    print("NOTIFICATION TRIGGERED")
+                    await send_notification_to_customer(send_by, userID, message, roomID)
+            except Exception as bg_err:
+                print("post_message_tasks error:", str(bg_err))
 
-            "send_time": timezone.now().strftime('%Y-%m-%d %H:%M:%S'),
-            "created_at": create_at,
-        }, room="admins")
-
-        await sio.emit("receive_message", {
-            "id": msg.id,
-            "room":room,
-            "sender":sender,
-
-            "message": message,
-            "message_type": message_type,
-            "send_by": send_by,
-            "agent_name": chat_agent_id,
-
-            #  FILE RETURN
-            "file": file,
-            "file_type": file_type,
-
-            #  PRODUCT RETURN
-            "product_id": product_id,
-
-            "send_time": timezone.now().strftime('%Y-%m-%d %H:%M:%S'),
-            "created_at": create_at,
-        }, room=f"agent_{agent_id}")
-
-        unseen_message_count = await unseen_message(room_obj.id)
-        print("unseen_message_count", unseen_message_count)
-
-        await sio.emit(
-            "update_user_list",
-            {
-                "room": room,
-                "last_message": message if message else "📎 File",
-                "new_room": created,
-                'last_sender': sender,
-                'sender_name': sender_name,
-                'id': room_obj.id,
-                'user_name': user_name,
-                'user_email': user_email,
-                'user_country_code':user_countryCode,
-                'user_mobile_number':user_mobileNumber,
-                'last_message_detail': {
-                    'message': message if message else "📎 File",
-                    'send_by': send_by
-                },
-                'agent_detail': {
-                    'agent_type': agent_type,
-                    'id': agent_id,
-                    'name': name,
-                    'email': email,
-                    'mobileNumber': mobileNumber,
-                },
-                'is_resolved': room_obj.is_resolved,
-                'last_message_send_date': msg.create_at.strftime('%Y-%m-%d %H:%M:%S'),
-                'unseen_count': unseen_message_count,
-                'is_online': room_obj.user_id in active_users, 
-            },
-            room="admins",
-        )
-
-        print("MESSAGE TO AGENT")
-        await sio.emit(
-            "update_user_list",
-            {
-                "room": room,
-                "last_message": message if message else "📎 File",
-                "new_room": created,
-                'last_sender': sender,
-                'sender_name': sender_name,
-                'id': room_obj.id,
-                'user_name': user_name,
-                'user_email': user_email,
-                # 'user_mobile_number':user_mobileNumber,
-                'last_message_detail': {
-                    'message': message if message else "📎 File",
-                    'send_by': send_by
-                },
-                'agent_detail': {
-                    'agent_type': agent_type,
-                    'id': agent_id,
-                    'name': name,
-                    'email': email,
-                    'mobileNumber': mobileNumber,
-                },
-                'is_resolved': room_obj.is_resolved,
-                'last_message_send_date': msg.create_at.strftime('%Y-%m-%d %H:%M:%S'),
-                'unseen_count': unseen_message_count,
-                'is_online': room_obj.user_id in active_users, 
-            },
-            room=f"agent_{agent_id}",
-        )
-        print("MESSAGE TO AGENT---- DOne")
-
-        # SEND NOTIFICATION
-        if send_by not in ["user","User"]:
-            print("NOTIFICATION TRIGGERED")
-            await send_notification_to_customer(send_by, userID, message, roomID)
+        asyncio.create_task(_post_message_tasks())
 
 
     except Exception as e:
