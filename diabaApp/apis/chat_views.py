@@ -69,7 +69,8 @@ def chat_history(request):
         messages_qs = models.ChatConversion.objects.filter(room__room=room).order_by("-create_at", "-id")
         total_records = messages_qs.count()
 
-        messages = messages_qs[first_row:last_row]
+        # Fetch the requested page (newest-first), then reverse so messages render oldest -> newest (latest at bottom)
+        messages = list(messages_qs[first_row:last_row])[::-1]
         messages_serializer = ChatConversionSerializer(
             messages, 
             many=True, 

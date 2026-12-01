@@ -18,39 +18,35 @@ async def save_message(data):
     else:
         await update_room(room, {"is_resolved": False})
 
-    if (data.get("file_type") in ["Audio", "audio","photo","Photo","dbImg"] and data.get("conversation_id") or data.get("message_type")=="resolved"):
-        get_message = await get_message_detail(data.get("conversation_id"))
-        
-        # msg = {
-        #     "user_id": data.get("user_id"),
-        #     "admin_id": data.get("admin_id"),
-        #     "chat_agent_id": room.chat_agent_id,
-        #     "room_id": room.id,
-        #     "message": data.get("message"),
-        #     "message_french": data.get("message_french"),
-        #     "message_type": data.get("message_type"),
-        #     "send_by": data.get("send_by"),
-        #     "product_id": data.get("product_id"),
-        #     "file": data.get("file"),
-        #     "file_type": data.get("file_type"),
-        #     "create_at": timezone.now(),
-        # }
+    conversation_id = data.get("conversation_id")
+    if conversation_id:
+        get_message = await get_message_detail(conversation_id)
+        if get_message:
+            return get_message
 
-        msg = get_message
+    file_val = data.get("file")
+    if isinstance(file_val, str):
+        if file_val.startswith("https://diaba-live.s3.amazonaws.com/"):
+            file_val = file_val.replace("https://diaba-live.s3.amazonaws.com/", "", 1)
+        elif file_val.startswith("/media/"):
+            file_val = file_val.replace("/media/", "", 1)
+    if file_val in ["", "null", "None"]:
+        file_val = None
 
-    else:
-        msg = await create_message({
-            "user_id": data.get("user_id"),
-            "admin_id": data.get("admin_id"),
-            "chat_agent_id": room.chat_agent_id,
-            "room_id": room.id,
-            "message": data.get("message"),
-            "message_french": data.get("message_french"),
-            "message_type": data.get("message_type"),
-            "send_by": data.get("send_by"),
-            "product_id": data.get("product_id"),
-            "create_at": timezone.now(),
-        })
+    msg = await create_message({
+        "user_id": data.get("user_id"),
+        "admin_id": data.get("admin_id"),
+        "chat_agent_id": room.chat_agent_id,
+        "room_id": room.id,
+        "message": data.get("message"),
+        "message_french": data.get("message_french"),
+        "message_type": data.get("message_type"),
+        "send_by": data.get("send_by"),
+        "product_id": data.get("product_id"),
+        "file": file_val,
+        "file_type": data.get("file_type"),
+        "create_at": timezone.now(),
+    })
     return msg
 
 

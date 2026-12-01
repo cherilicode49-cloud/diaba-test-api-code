@@ -297,8 +297,8 @@ async def send_message(sid, data):
         message_type = msg.message_type
         send_by = msg.send_by
         chat_agent_id = msg.chat_agent_id
-        file = msg.file.url if msg.file else None
-        file_type = msg.file_type
+        file = msg.file.url if msg.file else (data.get("file") or None)
+        file_type = msg.file_type or data.get("file_type")
         product_id = msg.product_id
         create_at = str(msg.create_at)
 

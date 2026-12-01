@@ -30,8 +30,7 @@ def create_message(data):
 
 @sync_to_async
 def get_message_detail(conversation_id):
-    message = ChatConversion.objects.get(id = conversation_id)
-    return message
+    return ChatConversion.objects.filter(id=conversation_id).first()
 
 @sync_to_async
 def get_available_agent():
