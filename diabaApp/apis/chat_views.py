@@ -90,7 +90,6 @@ def chat_history(request):
 
         res = {
             'chat_data': messages_serializer,
-            'data': messages_serializer,
             'total_records': total_records,
             'current_page': page_number,
             'total_pages': int(np.ceil(total_records / row_size)) if total_records > 0 else 1
@@ -155,7 +154,6 @@ def chat_room_list(request):
 
         res = {
             'chat_data': messages_serializer,
-            'data': messages_serializer,
             'total_records': total_records,
             'current_page': page_number,
             'total_pages': int(np.ceil(total_records / row_size)) if total_records > 0 else 1
@@ -482,7 +480,6 @@ def agent_chat_room_list(request):
 
         res = {
             'chat_data': messages_serializer,
-            'data': messages_serializer,
             'total_records': total_records,
             'current_page': page_number,
             'total_pages': int(np.ceil(total_records / row_size)) if total_records > 0 else 1
