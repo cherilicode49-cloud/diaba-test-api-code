@@ -2328,13 +2328,14 @@ def all_product_list(request):
                 Q(status__iexact='yuwi_go') | Q(status__iexact='yiwu_go') | 
                 Q(product_added_from__iexact='yuwi_go') | Q(product_added_from__iexact='yiwu_go')
             )
+            
         elif status_clean.lower() == 'all':
             query_filter = filter_condition
         else:
             query_filter = filter_condition & Q(status__iexact=status_clean)
     else:
         # Default behavior: Active Approved products
-        query_filter = filter_condition & Q(status__iexact='Active', product_verification='Approved')
+        query_filter = filter_condition & Q(product_verification='Approved')
 
     # Counts
     total_bulk_records = models.ProductDetail.objects.filter(
@@ -5334,25 +5335,60 @@ def product_verification_update(request):
 
 @csrf_exempt
 def pending_product_verification_list_admin(request):
-    json_data = request.body
-    stream = io.BytesIO(json_data)
-    python_data = JSONParser().parse(stream)
-    
-    page_number = int(python_data.get('page_number', 1))
-    row_size = int(python_data.get('row_data', 10))
-    last_row = row_size * page_number
-    first_row = last_row - row_size
+    try:
+        if request.body:
+            python_data = JSONParser().parse(io.BytesIO(request.body))
+        else:
+            python_data = request.GET.dict()
+    except Exception:
+        python_data = request.GET.dict() if hasattr(request, 'GET') else {}
 
-    total_pending_count = models.ProductDetail.objects.filter(product_verification = 'Pending').count()
-    all_product = models.ProductDetail.objects.filter(product_verification = 'Pending')[first_row:last_row]
+    page_number = int(python_data.get('page_number', 1) or 1)
+    row_size = int(python_data.get('row_data', 10) or 10)
+    last_row = row_size * page_number
+    first_row = max(0, last_row - row_size)
+
+    category_name = python_data.get('category_name', None)
+    subcategory_name = python_data.get('subcategory_name', None)
+    search_key = python_data.get('search_key', None)
+    if search_key in [None, '', 'null']:
+        search_key = python_data.get('search', None)
+
+    filter_condition = Q(product_verification='Pending', is_deleted=False)
+
+    if category_name not in [None, '', 'null']:
+        filter_condition &= Q(category__category=category_name)
+
+    if subcategory_name not in [None, '', 'null']:
+        filter_condition &= Q(subcategory__subcategory=subcategory_name)
+
+    if search_key not in [None, '', 'null']:
+        search_words = str(search_key).strip().split()
+        search_query = Q()
+        for word in search_words:
+            search_query &= (
+                Q(product_name__unaccent__icontains=word) |
+                Q(refpro__unaccent__icontains=word) |
+                Q(product_code__unaccent__icontains=word) |
+                Q(product_name_french__unaccent__icontains=word)
+            )
+        filter_condition &= search_query
+
+    total_pending_count = models.ProductDetail.objects.filter(filter_condition).count()
+    all_product = models.ProductDetail.objects.filter(
+        filter_condition
+    ).select_related('category', 'subcategory', 'vendor').order_by('-id')[first_row:last_row]
     serializer = ProductDetailSerializer(all_product, many=True).data
 
     res = {
         'data': serializer,
-        'total_pending_product_count':total_pending_count
+        'total_pending_product_count': total_pending_count,
+        'total_records': total_pending_count,
+        'current_page': page_number,
+        'total_pages': int(np.ceil(total_pending_count / row_size)) if (row_size > 0 and total_pending_count > 0) else (1 if total_pending_count > 0 else 0),
     }
     json_data = JSONRenderer().render(res)
-    return HttpResponse(json_data, content_type= 'application/json', status=200)
+    return HttpResponse(json_data, content_type='application/json', status=200)
 
 
 @csrf_exempt
