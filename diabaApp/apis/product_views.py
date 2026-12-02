@@ -3543,11 +3543,30 @@ def recently_view_product_list(request):
             print("Error-=-=-=--->",e)
             country = 'Egypt'
 
-        product = models.RecentlyViewProduct.objects.filter(customer = customer).order_by('-id')
+        try:
+            page_number = max(int(python_data.get('page_number') or python_data.get('page') or 1), 1)
+        except (ValueError, TypeError):
+            page_number = 1
+
+        try:
+            row_size = max(int(python_data.get('row_data') or python_data.get('row_size') or python_data.get('page_size') or 10), 1)
+        except (ValueError, TypeError):
+            row_size = 10
+
+        product_qs = models.RecentlyViewProduct.objects.filter(customer=customer).order_by('-id')
+        total_records = product_qs.count()
+        total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+        last_row = row_size * page_number
+        first_row = last_row - row_size
+
+        product = product_qs[first_row:last_row]
         serializer = RecentlyViewProductSerializer(product, many=True, context = {'country':country}).data
 
         res={
-            'data':serializer
+            'data':serializer,
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
         }
         return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status = 200)
     
@@ -5501,6 +5520,21 @@ def product_list_tag_result(request):
         currencyCode = python_data.get('currencyCode')
 
         try:
+            page_number = max(int(python_data.get('page_number') or python_data.get('page') or 1), 1)
+        except (ValueError, TypeError):
+            page_number = 1
+
+        try:
+            row_size = max(int(python_data.get('row_data') or python_data.get('row_size') or python_data.get('page_size') or 10), 1)
+        except (ValueError, TypeError):
+            row_size = 10
+
+        last_row = row_size * page_number
+        first_row = last_row - row_size
+        total_records = 0
+        total_pages = 1
+
+        try:
             if currencyCode not in [None, '', 'null']:
                 country_obj = models.CountryWithCurrency.objects.filter(currency_code=currencyCode).first()
                 country_name = country_obj.country_name if country_obj else "Egypt"
@@ -5599,15 +5633,18 @@ def product_list_tag_result(request):
             else:
                 tag_result = products.distinct().order_by('product_name')
 
-            # Serialize primary results
-            tag_result_serializer = ProductSearchSerializer(
-                tag_result, many=True, context={'country': country_name}
-            ).data
+            # Paginate and serialize primary results
+            total_records = tag_result.count()
+            if total_records > 0:
+                total_pages = int(math.ceil(total_records / row_size))
+                tag_result_serializer = ProductSearchSerializer(
+                    tag_result[first_row:last_row], many=True, context={'country': country_name}
+                ).data
 
             # =====================================
             # FALLBACK SEARCH (IF NO RESULTS FOUND)
             # =====================================
-            if not tag_result_serializer and tag not in [None, '', 'null']:
+            if total_records == 0 and tag not in [None, '', 'null']:
                 # Setup cleaner string manipulations on the fields for fallback matching
                 products_clean_fields = models.ProductDetail.objects.filter(
                     available_country__id=country, status='Active'
@@ -5617,6 +5654,7 @@ def product_list_tag_result(request):
                     clean_refpro=Lower(Replace(Replace(Replace('refpro', Value(' '), Value('')), Value('-'), Value('')), Value('_'), Value('')))
                 )
 
+                without_tag_result = None
                 try:
                     tag_name = models.ProductTag.objects.get(id=tag).tag
                     fallback_search = re.sub(r'(.)\1+', r'\1', tag_name.lower()).replace(" ", "").replace("-", "").replace("_", "")
@@ -5627,10 +5665,6 @@ def product_list_tag_result(request):
                         Q(clean_refpro__icontains=fallback_search)
                     ).distinct()
 
-                    tag_result_serializer = ProductSearchSerializer(
-                        without_tag_result, many=True, context={'country': country_name}
-                    ).data
-
                 except Exception:
                     if search_clean:
                         without_tag_result = products_clean_fields.filter(
@@ -5639,11 +5673,19 @@ def product_list_tag_result(request):
                             Q(clean_refpro__icontains=search_clean)
                         ).distinct()
 
-                        tag_result_serializer = ProductSearchSerializer(
-                            without_tag_result, many=True, context={'country': country_name}
-                        ).data
+                if without_tag_result is not None:
+                    total_records = without_tag_result.count()
+                    total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+                    tag_result_serializer = ProductSearchSerializer(
+                        without_tag_result[first_row:last_row], many=True, context={'country': country_name}
+                    ).data
 
-        res = {"data": tag_result_serializer}
+        res = {
+            "data": tag_result_serializer,
+            "total_records": total_records,
+            "current_page": page_number,
+            "total_pages": total_pages,
+        }
         return HttpResponse(JSONRenderer().render(res), content_type="application/json", status=200)
 
 

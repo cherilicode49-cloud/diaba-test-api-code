@@ -496,7 +496,23 @@ def customer_wishlist_cart_list(request):
             user = models.CustomerDetail.objects.get(id = customer)
             
             if flag == 'wishlist':
-                wishlist_data = models.WishlistDetail.objects.filter(customer= customer)
+                try:
+                    page_number = max(int(python_data.get('page_number') or python_data.get('page') or 1), 1)
+                except (ValueError, TypeError):
+                    page_number = 1
+
+                try:
+                    row_size = max(int(python_data.get('row_data') or python_data.get('row_size') or python_data.get('page_size') or 10), 1)
+                except (ValueError, TypeError):
+                    row_size = 10
+
+                wishlist_qs = models.WishlistDetail.objects.filter(customer=customer).order_by('-id')
+                total_records = wishlist_qs.count()
+                total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+                last_row = row_size * page_number
+                first_row = last_row - row_size
+
+                wishlist_data = wishlist_qs[first_row:last_row]
                 wishlist_serializer = WishlistDetailSerializer(wishlist_data, many=True).data
 
                 # Calculate tracking_amount for wishlist
@@ -527,6 +543,9 @@ def customer_wishlist_cart_list(request):
 
                 res={
                     'data':wishlist_serializer,
+                    'total_records': total_records,
+                    'current_page': page_number,
+                    'total_pages': total_pages,
                     'tracking_amount': tracking_amount,
                     'tracking_amount_view': view_fmt_wl(tracking_amount),
                     'wallet_balance': wallet_balance_in_currency,

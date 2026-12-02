@@ -1427,50 +1427,107 @@ def customer_order_list(request):
     if request.method == 'POST':
         python_data = JSONParser().parse(io.BytesIO(request.body))
         customer = python_data.get('customer')
-        check_customer = models.CustomerDetail.objects.filter(id = customer).count()
-        if check_customer == 1:
 
-            order_list = models.OrderDetail.objects.filter(customer = customer).order_by('-id')
+        try:
+            page_number = max(int(python_data.get('page_number') or python_data.get('page') or 1), 1)
+        except (ValueError, TypeError):
+            page_number = 1
+
+        try:
+            row_size = max(int(python_data.get('row_data') or python_data.get('row_size') or python_data.get('page_size') or 10), 1)
+        except (ValueError, TypeError):
+            row_size = 10
+
+        status_filter = str(python_data.get('status') or '').strip()
+
+        check_customer = models.CustomerDetail.objects.filter(id=customer).count()
+        if check_customer == 1:
+            order_qs = models.OrderDetail.objects.filter(customer=customer).order_by('-id')
+
+            if status_filter and status_filter.lower() != 'all':
+                order_qs = order_qs.filter(
+                    Q(productorderdetail__status__iexact=status_filter) |
+                    Q(order_status__iexact=status_filter)
+                ).distinct()
+
+            total_records = order_qs.count()
+            total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+            last_row = row_size * page_number
+            first_row = last_row - row_size
+            order_list = order_qs[first_row:last_row]
+
+            allowed_order_fields = {
+                'id', 'order_id', 'created_at', 'total_price', 'currency',
+                'air_shipping_price', 'ship_shipping_price', 'express_shipping_price',
+                'is_order_track', 'cargo_name', 'payment_type', 'invoice', 'bank_detail',
+                'is_wallet_used', 'wallet_amount_used', 'wallet_transaction_ref',
+                'customer_address', 'product'
+            }
+            allowed_address_fields = {
+                'recipient_name', 'street_address', 'city', 'country', 'mobile_number'
+            }
+            allowed_product_fields = {
+                'id', 'product', 'order_id', 'product_name', 'variant_name', 'variant_image',
+                'quantity', 'price', 'total_price', 'currency', 'status', 'shipping_via',
+                'container_id', 'created_at', 'review'
+            }
+
             list_data = []
-            for order in order_list:
-                order_data = models.OrderDetail.objects.get(id = order.id)
+            for order_data in order_list:
                 order_serializer = OrderDetailDataSerializer(order_data).data
 
                 list_product_data = []
-                get_all_product = models.ProductOrderDetail.objects.filter(order = order.id)
+                get_all_product = models.ProductOrderDetail.objects.filter(order=order_data.id)
                 for product in get_all_product:
-                    product = models.ProductOrderDetail.objects.get(id = product.id)
-
                     product_data = ProductOrderDetailSerializer(product).data
 
-                    check_review = models.ProductReview.objects.filter(product = product.product).count()
-                    # print(check_review, 'check_review')
-                    review_data = ''
-                    if check_review == 1:
-                        review = models.ProductReview.objects.get(product = product.product)
-                        review_data = ProductReviewSerializer(review).data
-                    product_data.update({'review':review_data})
-                    list_product_data.append(product_data)
-                
-                order_serializer.update({'product':list_product_data})
+                    review = models.ProductReview.objects.filter(product=product.product).first()
+                    review_data = ProductReviewSerializer(review).data if review else ''
+                    product_data['review'] = review_data
+
+                    trimmed_product = {
+                        k: product_data.get(k) for k in allowed_product_fields if k in product_data
+                    }
+                    list_product_data.append(trimmed_product)
+
+                order_serializer['product'] = list_product_data
 
                 # Track if wallet balance was used for this order
                 wallet_tx = models.WalletTransaction.objects.filter(
-                    source_id=order.order_id,
+                    source_id=order_data.order_id,
                     transaction_type='Debit',
                     status='Success'
                 ).first()
                 order_serializer['is_wallet_used'] = bool(wallet_tx)
                 order_serializer['wallet_amount_used'] = float(wallet_tx.amount) if wallet_tx else 0.0
-                order_serializer['wallet_currency'] = wallet_tx.currency if wallet_tx else order.currency_name
                 order_serializer['wallet_transaction_ref'] = wallet_tx.transaction_ref if wallet_tx else None
 
-                list_data.append(order_serializer)
+                addr = order_serializer.get('customer_address')
+                if isinstance(addr, dict):
+                    order_serializer['customer_address'] = {
+                        k: addr.get(k) for k in allowed_address_fields if k in addr
+                    }
 
-            res={
-                'data':list_data
+                trimmed_order = {
+                    k: order_serializer.get(k) for k in allowed_order_fields if k in order_serializer
+                }
+                list_data.append(trimmed_order)
+
+            res = {
+                'data': list_data,
+                'total_records': total_records,
+                'current_page': page_number,
+                'total_pages': total_pages,
             }
-            return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status=200)
+            return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
+
+        res = {
+            'data': [],
+            'total_records': 0,
+            'current_page': page_number,
+            'total_pages': 1,
+        }
+        return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
                 
 
 

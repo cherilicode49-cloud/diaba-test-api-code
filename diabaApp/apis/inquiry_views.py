@@ -255,12 +255,55 @@ def customer_inquiry_list(request):
     if request.method == "POST":
         python_data = JSONParser().parse(io.BytesIO(request.body))
         customer = python_data.get('customer')
-        get_inquiry = models.ProductInquiry.objects.filter(customer = customer).order_by('-id')
-        serialiser = ProductInquirySerializer(get_inquiry, many=True).data
-        res={
-            'data':serialiser
+
+        try:
+            page_number = max(int(python_data.get('page_number') or python_data.get('page') or 1), 1)
+        except (ValueError, TypeError):
+            page_number = 1
+
+        try:
+            row_size = max(int(python_data.get('row_data') or python_data.get('row_size') or python_data.get('page_size') or 10), 1)
+        except (ValueError, TypeError):
+            row_size = 10
+
+        status_filter = str(python_data.get('status') or '').strip()
+        search_str = str(python_data.get('search') or '').strip()
+
+        base_qs = models.ProductInquiry.objects.filter(customer=customer).order_by('-id')
+
+        if search_str:
+            base_qs = base_qs.filter(
+                Q(product_name__icontains=search_str) |
+                Q(inquiry_code__icontains=search_str) |
+                Q(description__icontains=search_str)
+            )
+
+        counts = {
+            'all': base_qs.count(),
+            'pending': base_qs.filter(status__iexact='Pending').count(),
+            'closed': base_qs.filter(status__iexact='Closed').count(),
         }
-        return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status = 200)
+
+        filtered_qs = base_qs
+        if status_filter and status_filter.lower() != 'all':
+            filtered_qs = filtered_qs.filter(status__iexact=status_filter)
+
+        total_records = filtered_qs.count()
+        total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+        last_row = row_size * page_number
+        first_row = last_row - row_size
+
+        get_inquiry = filtered_qs[first_row:last_row]
+        serialiser = ProductInquirySerializer(get_inquiry, many=True).data
+
+        res = {
+            'data': serialiser,
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+            'counts': counts,
+        }
+        return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
 
 
 @csrf_exempt
