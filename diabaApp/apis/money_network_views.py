@@ -47,52 +47,79 @@ def all_money_network_list(request):
 def money_network_list(request):
     if request.method == "POST":
         python_data = JSONParser().parse(io.BytesIO(request.body))
-        country_key = python_data.get('country_key')
-        amount = python_data.get('amount')
+        country_key = str(python_data.get('country_key') or '').strip().upper()
+        currency = str(
+            python_data.get('currency')
+            or python_data.get('currencyCode')
+            or python_data.get('currency_code')
+            or ''
+        ).strip().upper()
+
+        raw_amount = python_data.get('amount')
+        try:
+            amount = float(str(raw_amount).replace(',', '').strip()) if raw_amount not in [None, '', 'null'] else 0.0
+        except (ValueError, TypeError):
+            amount = 0.0
+
         print(python_data, 'python_data')
-        all_network = models.MoneyNetwork.objects.filter(country__key = country_key, status="Active").order_by('id')
-        serializer = MoneyNetworkSerializer(all_network, many=True).data
-                
-        check_cash_record = models.CountryCashLimit.objects.filter(country__country_iso_alphaTwo_key = country_key).count()
-        if check_cash_record == 1:
-            cash_record = models.CountryCashLimit.objects.get(country__country_iso_alphaTwo_key = country_key)
-            print(cash_record, int(cash_record.cash_limit))
-            if int(cash_record.cash_limit) > int(amount):
-                print(True)
-                all_network = models.MoneyNetwork.objects.filter(country__key = country_key,status="Active").exclude(value__in = ["cash","bank"]).order_by('id')
-                serializer = MoneyNetworkSerializer(all_network, many=True).data
-            else:
-                print(False)
-                all_network = models.MoneyNetwork.objects.filter(country__key = country_key,status="Active").order_by('id')
-                serializer = MoneyNetworkSerializer(all_network, many=True).data
-                
-                print("serializer---->",serializer)
 
-                bank_detail  = models.CountryWiseBankDetail.objects.filter(country__country_iso_alphaTwo_key = country_key).order_by('id').first()
-                bank_detail_serializer = CountryWiseBankDetailSerializer(bank_detail).data
+        stripe_option = {
+            "label": "Carte bancaire",
+            "value": "stripe",
+            "icon": "https://diaba-live.s3.eu-west-3.amazonaws.com/image/network_icon/credit-card.png",
+        }
 
-                [item.update({'bank_detail': bank_detail_serializer}) for item in serializer if item.get('value') == 'bank']
-
-                print("serializer--->",serializer)
-            
-
+        if currency == 'USD':
+            serializer = []
+            if country_key:
+                usd_networks = models.MoneyNetwork.objects.filter(
+                    country__key=country_key,
+                    status="Active",
+                    value__iexact="bictorys"
+                ).order_by('id')
+                serializer = list(MoneyNetworkSerializer(usd_networks, many=True).data)
+            if not any(item.get('value') == 'stripe' for item in serializer):
+                serializer.append(stripe_option)
         else:
-           serializer = [{
-            "label": "Carte bancaire",
-            "value": "stripe",
-            "icon": "https://diaba-live.s3.eu-west-3.amazonaws.com/image/network_icon/credit-card.png",
-            }]
+            cash_record = models.CountryCashLimit.objects.filter(
+                country__country_iso_alphaTwo_key=country_key
+            ).first() if country_key else None
 
-        if serializer == []:
-           serializer = [{
-            "label": "Carte bancaire",
-            "value": "stripe",
-            "icon": "https://diaba-live.s3.eu-west-3.amazonaws.com/image/network_icon/credit-card.png",
-            }]
-            
-                
+            if cash_record:
+                cash_limit = float(cash_record.cash_limit or 0)
+                print(cash_record, cash_limit)
+                if cash_limit > amount:
+                    print(True)
+                    all_network = models.MoneyNetwork.objects.filter(
+                        country__key=country_key, status="Active"
+                    ).exclude(value__in=["cash", "bank"]).order_by('id')
+                    serializer = list(MoneyNetworkSerializer(all_network, many=True).data)
+                else:
+                    print(False)
+                    all_network = models.MoneyNetwork.objects.filter(
+                        country__key=country_key, status="Active"
+                    ).order_by('id')
+                    serializer = list(MoneyNetworkSerializer(all_network, many=True).data)
+
+                    bank_detail = models.CountryWiseBankDetail.objects.filter(
+                        country__country_iso_alphaTwo_key=country_key
+                    ).order_by('id').first()
+                    if bank_detail:
+                        bank_detail_serializer = CountryWiseBankDetailSerializer(bank_detail).data
+                        for item in serializer:
+                            if item.get('value') == 'bank':
+                                item['bank_detail'] = bank_detail_serializer
+
+                if not any(item.get('value') == 'stripe' for item in serializer):
+                    serializer.append(stripe_option)
+            else:
+                serializer = [stripe_option]
+
+        if not serializer:
+            serializer = [stripe_option]
+
         res = {
-            'data': serializer 
+            'data': serializer
         }
         json_data = JSONRenderer().render(res)
-        return HttpResponse(json_data, content_type= 'application/json', status=200)
+        return HttpResponse(json_data, content_type='application/json', status=200)

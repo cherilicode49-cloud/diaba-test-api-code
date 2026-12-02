@@ -752,13 +752,17 @@ def order_create_wave_orange(request):
         digits = "abcdefghjiklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
         random_data = ""
        
-        if currency == "USD":
+        if not currency or str(currency).upper().strip() == "USD":
             currency_symbol = "$"
             currency_name = "USD"
         else:
-            get_currency = models.CountryWithCurrency.objects.filter(currency_code = currency).first()
-            currency_symbol = get_currency.currency_symbol 
-            currency_name = currency
+            get_currency = models.CountryWithCurrency.objects.filter(currency_code__iexact=str(currency).strip()).first()
+            if get_currency:
+                currency_symbol = get_currency.currency_symbol
+                currency_name = get_currency.currency_code or currency
+            else:
+                currency_symbol = "$"
+                currency_name = "USD"
        
         for i in range(4) :
             random_data += digits[math.floor(random.random() * 52)]
@@ -1092,13 +1096,17 @@ def inquiry_order_create(request):
         digits = "abcdefghjiklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
         random_data = ""
        
-        if currency == "USD":
+        if not currency or str(currency).upper().strip() == "USD":
             currency_symbol = "$"
             currency_name = "USD"
         else:
-            get_currency = models.CountryWithCurrency.objects.filter(currency_code = currency).first()
-            currency_symbol = get_currency.currency_symbol 
-            currency_name = currency
+            get_currency = models.CountryWithCurrency.objects.filter(currency_code__iexact=str(currency).strip()).first()
+            if get_currency:
+                currency_symbol = get_currency.currency_symbol
+                currency_name = get_currency.currency_code or currency
+            else:
+                currency_symbol = "$"
+                currency_name = "USD"
        
         for i in range(4) :
             random_data += digits[math.floor(random.random() * 52)]
@@ -1681,6 +1689,55 @@ def order_detail_admin(request):
             'wallet_transaction_ref': None
         }
 
+        # Calculate tax_price (2.5% matching customer_wishlist_cart_list) if stored tax_price is 0/empty
+        try:
+            stored_tax = float(str(order_serializer.get('tax_price') or 0).replace(',', '').strip())
+        except (ValueError, TypeError):
+            stored_tax = 0.0
+
+        is_usd_order = (
+            str(order_data.currency_name or '').upper().strip() == 'USD'
+            or str(order_data.currency or '').strip() == '$'
+        )
+        if stored_tax <= 0:
+            try:
+                if order_data.original_total_amount not in [None, '', 'null']:
+                    subtotal = float(str(order_data.original_total_amount).replace(',', '').strip())
+                else:
+                    subtotal = sum(float(str(p.total_price or 0).replace(',', '').strip()) for p in get_all_product)
+            except (ValueError, TypeError):
+                subtotal = 0.0
+
+            try:
+                discount_val = float(str(order_data.discount_price or 0).replace(',', '').strip())
+            except (ValueError, TypeError):
+                discount_val = 0.0
+            try:
+                air_val = float(str(order_data.air_shipping_price or 0).replace(',', '').strip())
+            except (ValueError, TypeError):
+                air_val = 0.0
+            try:
+                ship_val = float(str(order_data.ship_shipping_price or 0).replace(',', '').strip())
+            except (ValueError, TypeError):
+                ship_val = 0.0
+            try:
+                exp_val = float(str(order_data.express_shipping_price or 0).replace(',', '').strip())
+            except (ValueError, TypeError):
+                exp_val = 0.0
+
+            amount_before_tax = max(0.0, subtotal - discount_val) + air_val + ship_val + exp_val
+            if amount_before_tax > 0:
+                computed_tax = round(amount_before_tax * 0.025, 2) if is_usd_order else round(amount_before_tax * 0.025)
+            else:
+                try:
+                    tp = float(str(order_data.total_price or 0).replace(',', '').strip())
+                except (ValueError, TypeError):
+                    tp = 0.0
+                computed_tax = round((tp / 1.025) * 0.025, 2) if is_usd_order else round((tp / 1.025) * 0.025)
+
+            order_serializer['tax_price'] = computed_tax
+        order_serializer['tax_percentage'] = 2.5
+
         res={
             'data':order_serializer,
             'product_data':list_data,
@@ -2052,7 +2109,15 @@ def all_order_inquiry_list_app(request):
         
         customer = python_data.get('customer')
 
-        order_list = models.OrderDetail.objects.filter(customer = customer, payment_type = "inquiry",status = "inquiry").order_by('-id')
+        order_list = models.OrderDetail.objects.filter(
+            Q(customer=customer) &
+            (
+                Q(payment_type__iexact="inquiry") |
+                Q(order_status__iexact="inquiry") |
+                Q(status__iexact="inquiry") |
+                Q(order_id__istartswith="inq-diaba-")
+            )
+        ).exclude(is_deleted=True).order_by('-id')
         order_count = order_list.count()
 
         list_data = []
