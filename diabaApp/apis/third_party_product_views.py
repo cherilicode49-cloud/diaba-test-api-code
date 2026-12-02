@@ -304,7 +304,14 @@ def _fetch_third_party_products_data(params, headers=None):
         for img_k in ['picture1', 'picture2', 'picture3', 'picture']:
             val = item.get(img_k)
             if val:
-                full_img_url = val if val.startswith('http') else f"https://img1.yiwugou.com/{val}"
+                if val.startswith("//"):
+                    full_img_url = "https:" + val
+                elif val.startswith("http://"):
+                    full_img_url = "https://" + val[7:]
+                elif val.startswith("https://"):
+                    full_img_url = val
+                else:
+                    full_img_url = f"https://img1.yiwugou.com/{val.lstrip('/')}"
                 if full_img_url not in images:
                     images.append(full_img_url)
 
@@ -1228,7 +1235,13 @@ def _normalize_yiwugo_image_url(url):
     # Strip OSS transforms / query parameters (e.g. ?x-oss-process=image/resize...)
     # This keeps direct CDN URLs clean and well under 100 chars (typically 75-87 chars)
     val = val.split("?")[0].strip()
-    return val if val.startswith("http") else f"https://img1.yiwugou.com/{val.lstrip('/')}"
+    if val.startswith("//"):
+        return "https:" + val
+    if val.startswith("http://"):
+        return "https://" + val[7:]
+    if val.startswith("https://"):
+        return val
+    return f"https://img1.yiwugou.com/{val.lstrip('/')}"
 
 
 def _download_image_as_content_file(url, prefix="ywg"):

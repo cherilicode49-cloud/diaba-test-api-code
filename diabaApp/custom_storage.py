@@ -14,12 +14,22 @@ class CustomS3Boto3Storage(S3Boto3Storage):
         if not name:
             return ""
         name_str = str(name).strip()
+        if name_str.startswith("//"):
+            name_str = "https:" + name_str
+        elif name_str.startswith("http://"):
+            name_str = "https://" + name_str[7:]
+
         if (
-            name_str.startswith("http://")
-            or name_str.startswith("https://")
+            name_str.startswith("https://")
             or "img.yiwugo.com" in name_str
             or "yfimg.yiwugo.com" in name_str
+            or "yiwugou.com" in name_str
         ):
+            if not name_str.startswith("https://"):
+                return "https://" + name_str.lstrip("/")
             return name_str
-        return super().url(name, parameters=parameters, expire=expire, http_method=http_method)
+        result = super().url(name, parameters=parameters, expire=expire, http_method=http_method)
+        if result and str(result).startswith("http://"):
+            result = "https://" + str(result)[7:]
+        return result
 

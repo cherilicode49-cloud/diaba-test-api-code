@@ -1896,8 +1896,13 @@ def variant_order_status_update(request):
 
             token = status_create.order.customer.FCMToken
             product_name = status_create.variant.product.product_name
-            prod_img = str(status_create.variant.product.product_image_1 or "")
-            product_image = prod_img if prod_img.startswith(("http://", "https://")) else (IMAGE_URL + prod_img)
+            prod_img = str(status_create.variant.product.product_image_1 or "").strip()
+            if prod_img.startswith("http://"):
+                product_image = "https://" + prod_img[7:]
+            elif prod_img.startswith("https://"):
+                product_image = prod_img
+            else:
+                product_image = IMAGE_URL + prod_img
             # print(product_image, 'product_image')
             # product_name = full_name[:15] + "..." if len(full_name) > 15 else full_name
             title = 'Order Status Updated'
