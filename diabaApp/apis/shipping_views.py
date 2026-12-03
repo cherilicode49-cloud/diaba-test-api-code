@@ -31,6 +31,7 @@ from django.template.loader import get_template
 from django.core.mail import send_mail
 
 from diabaApp.serializer import DeliveryDayDetailSerializer, AvailableCountryForDeliverySerializer
+from diabaApp.auth_helper import admin_token_required
 
 
 
@@ -709,6 +710,7 @@ def all_delivery_days_list(request):
 
 
 @csrf_exempt
+@admin_token_required
 def delivery_day_detail_list_admin(request):
     """
     List Delivery Day Details (Admin).
@@ -754,6 +756,7 @@ def delivery_day_detail_list_admin(request):
 
 
 @csrf_exempt
+@admin_token_required
 def delivery_day_detail_add_admin(request):
     """
     Add Delivery Day Detail (Admin).
@@ -811,6 +814,7 @@ def delivery_day_detail_add_admin(request):
 
 
 @csrf_exempt
+@admin_token_required
 def delivery_day_detail_update_admin(request):
     """
     Update Delivery Day Detail (Admin).
@@ -873,6 +877,7 @@ def delivery_day_detail_update_admin(request):
 
 
 @csrf_exempt
+@admin_token_required
 def delivery_day_detail_delete_admin(request):
     """
     Delete Delivery Day Detail (Admin).
@@ -900,6 +905,7 @@ def delivery_day_detail_delete_admin(request):
 
 
 @csrf_exempt
+@admin_token_required
 def delivery_day_available_countries_admin(request):
     """
     Get Available Countries for Delivery Days (Admin).

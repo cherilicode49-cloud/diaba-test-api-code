@@ -1,3 +1,4 @@
+import logging
 from django.views.decorators.csrf import csrf_exempt
 from diabaApp import models
 from rest_framework.renderers import JSONRenderer
@@ -32,10 +33,12 @@ from django.db.models import Max, Min
 from googletrans import Translator
 from django.core.files.base import ContentFile, File
 from PIL import Image
+logger = logging.getLogger(__name__)
 from io import BytesIO
-from diabaApp.utils import track_user_activity
+from diabaApp.utils import track_user_activity, get_country_from_ip, resolve_customer_country
 
 from django.contrib.postgres.search import TrigramSimilarity
+from diabaApp.auth_helper import admin_token_required
 import os 
 import threading 
 from django.db.models import Q, F, Count, Case, Sum, When, IntegerField, Value, OuterRef, Subquery, ExpressionWrapper, CharField, FloatField
@@ -404,12 +407,14 @@ def product_model_variant_create(request):
     product.save()
     try: 
         product.available_country.set(available_country)
-    except:
+    except Exception as e:
+        logger.exception("Unhandled exception: %s", e)
         product.available_country.clear()
 
     try: 
         product.tag.set(tag)
-    except:
+    except Exception as e:
+        logger.exception("Unhandled exception: %s", e)
         product.tag.clear()
 
 
@@ -1046,6 +1051,7 @@ def product_vendor_status_update(request):
 
 
 @csrf_exempt
+@admin_token_required
 def product_detail_admin(request):
     if request.method == 'POST':
         python_data = JSONParser().parse(io.BytesIO(request.body))
@@ -1162,27 +1168,12 @@ def product_detail_app(request):
             return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=404)
 
         # Resolve country for currency and prices using currencyCode
-        try:
-            if currencyCode not in [None, '', 'null']:
-                c_obj = models.CountryWithCurrency.objects.filter(currency_code=currencyCode).first()
-                if c_obj:
-                    country = c_obj.country_name
-            elif country in [None, '', 'null']:
-                if ip_address:
-                    cached_ip = cache.get(f"ip_country_{ip_address}")
-                    if cached_ip:
-                        country = cached_ip
-                    else:
-                        try:
-                            resp = requests.get(f'https://ipapi.co/{ip_address}/json/', timeout=1.5).json()
-                            country = resp.get("country_name") or "Egypt"
-                            cache.set(f"ip_country_{ip_address}", country, 86400)
-                        except Exception:
-                            country = "Egypt"
-                else:
-                    country = "Egypt"
-        except Exception:
-            country = country or 'Egypt'
+        country = resolve_customer_country(
+            currency_code=currencyCode,
+            country=country,
+            ip_address=ip_address,
+            default_country='Egypt',
+        )
 
         # Check if user is found, then check country and find record in DeliveryDayDetail table, else add default data
         user = None
@@ -1466,55 +1457,14 @@ def product_search(request):
         ip_address = python_data.get('ip_address')
         user_id = python_data.get('user_id')
 
-        try:
-            if currencyCode not in [None,'','null']:
-                country = models.CountryWithCurrency.objects.filter(currency_code = currencyCode).first().country_name
-            elif countryCallingCode not in [None,'','null']:
-                country = models.CountryWithCurrency.objects.filter(country_calling_code = countryCallingCode).first().country_name
-                
-            elif user_id:
-                user = models.CustomerDetail.objects.get(id = user_id)
-                countryCode = user.countryCode
-
-                if models.CountryWithCurrency.objects.filter(country_calling_code = countryCode).exists():
-                    country = models.CountryWithCurrency.objects.get(country_calling_code = countryCode).country_name
-                else:
-                    if country not in [None,'','null']:
-                        country = country
-                    else:
-                        try:
-                            response = requests.get(f'https://ipapi.co/{ip_address}/json/')
-                            response = response.json()
-                            country = response.get("country_name")
-                            print("response====>",response)
-
-                            if country in [None,'','null']:
-                                country = "Egypt"
-
-                        except Exception as e:
-                            print("Errroooorrr----->",e)
-                            country = "Egypt"
-                        
-
-            else:
-                if country in [None,'','null']:
-                    try:
-                        response = requests.get(f'https://ipapi.co/{ip_address}/json/')
-                        response = response.json()
-                        country = response.get("country_name")
-                        print("response====>",response)
-
-                        if country in [None,'','null']:
-                            country = "Egypt"
-
-                    except Exception as e:
-                        print("Errroooorrr----->",e)
-                        country = "Egypt"
-                else:
-                    country = country
-        except Exception as e:
-            print("Error-=-=-=--->",e)
-            country = 'Egypt'
+        country = resolve_customer_country(
+            currency_code=currencyCode,
+            country_calling_code=countryCallingCode,
+            user_id=user_id,
+            country=country,
+            ip_address=ip_address,
+            default_country='Egypt',
+        )
 
         if search:
             track_user_activity(
@@ -2241,6 +2191,7 @@ def product_search_suggestion(request):
 
 
 @csrf_exempt
+@admin_token_required
 def product_list_admin(request):
     product= models.ProductDetail.objects.all()
     serializer = ProductDetailSerializer(product, many=True).data
@@ -2558,7 +2509,8 @@ def all_product_country(request):
             else:
                 country_list = models.ProductCountry.objects.filter(Q(name = 'All')|Q(countryCode = countryCode)).order_by('id')
 
-        except:
+        except Exception as e:
+            logger.exception("Unhandled exception: %s", e)
 
             country_list = models.ProductCountry.objects.annotate(
                 all_first=Case(   
@@ -3072,16 +3024,7 @@ def get_country(data):
             return country
 
         if ip_address:
-
-            response = requests.get(
-                f"https://ipapi.co/{ip_address}/json/",
-                timeout=3
-            ).json()
-
-            return response.get(
-                "country_name",
-                DEFAULT_COUNTRY
-            )
+            return get_country_from_ip(ip_address, default=DEFAULT_COUNTRY)
 
     except Exception as e:
         print("Country Error =====>", e)
@@ -3494,55 +3437,14 @@ def recently_view_product_list(request):
         ip_address = python_data.get('ip_address')
         user_id = python_data.get('customer')
 
-        try:
-            if currencyCode not in [None,'','null']:
-                country = models.CountryWithCurrency.objects.filter(currency_code = currencyCode).first().country_name
-            elif countryCallingCode not in [None,'','null']:
-                country = models.CountryWithCurrency.objects.filter(country_calling_code = countryCallingCode).first().country_name
-                
-            elif user_id:
-                user = models.CustomerDetail.objects.get(id = user_id)
-                countryCode = user.countryCode
-
-                if models.CountryWithCurrency.objects.filter(country_calling_code = countryCode).exists():
-                    country = models.CountryWithCurrency.objects.get(country_calling_code = countryCode).country_name
-                else:
-                    if country not in [None,'','null']:
-                        country = country
-                    else:
-                        try:
-                            response = requests.get(f'https://ipapi.co/{ip_address}/json/')
-                            response = response.json()
-                            country = response.get("country_name")
-                            print("response====>",response)
-
-                            if country in [None,'','null']:
-                                country = "Egypt"
-
-                        except Exception as e:
-                            print("Errroooorrr----->",e)
-                            country = "Egypt"
-                        
-
-            else:
-                if country in [None,'','null']:
-                    try:
-                        response = requests.get(f'https://ipapi.co/{ip_address}/json/')
-                        response = response.json()
-                        country = response.get("country_name")
-                        print("response====>",response)
-
-                        if country in [None,'','null']:
-                            country = "Egypt"
-
-                    except Exception as e:
-                        print("Errroooorrr----->",e)
-                        country = "Egypt"
-                else:
-                    country = country
-        except Exception as e:
-            print("Error-=-=-=--->",e)
-            country = 'Egypt'
+        country = resolve_customer_country(
+            currency_code=currencyCode,
+            country_calling_code=countryCallingCode,
+            user_id=user_id,
+            country=country,
+            ip_address=ip_address,
+            default_country='Egypt',
+        )
 
         try:
             page_number = max(int(python_data.get('page_number') or python_data.get('page') or 1), 1)
@@ -4644,7 +4546,8 @@ def bulk_upload(request):
             if price_val < 0:
                 raise Exception()
             new_sheet[f"{letters[9]}{row_index}"] = round(price_val)
-        except:
+        except Exception as e:
+            logger.exception("Unhandled exception: %s", e)
             new_sheet[f"{letters[9]}{row_index}"].fill = PatternFill(fill_type="solid", start_color="FFFF00")
             list_reason.append("Invalid price")
             invalid_count += 1
@@ -4655,7 +4558,8 @@ def bulk_upload(request):
             if val < 0:
                 raise Exception()
             new_sheet[f"{letters[10]}{row_index}"] = round(val)
-        except:
+        except Exception as e:
+            logger.exception("Unhandled exception: %s", e)
             new_sheet[f"{letters[10]}{row_index}"].fill = PatternFill(fill_type="solid", start_color="FFFF00")
             list_reason.append("Invalid final price")
             invalid_count += 1
@@ -4666,7 +4570,8 @@ def bulk_upload(request):
             if val < 1:
                 raise Exception()
             new_sheet[f"{letters[11]}{row_index}"] = val
-        except:
+        except Exception as e:
+            logger.exception("Unhandled exception: %s", e)
             new_sheet[f"{letters[11]}{row_index}"].fill = PatternFill(fill_type="solid", start_color="FFFF00")
             list_reason.append("Invalid min qty")
             invalid_count += 1
@@ -4677,7 +4582,8 @@ def bulk_upload(request):
                 v = float(val)
                 if v <= 0:
                     raise Exception()
-            except:
+            except Exception as e:
+                logger.exception("Unhandled exception: %s", e)
                 new_sheet[f"{letters[idx]}{row_index}"].fill = PatternFill(fill_type="solid", start_color="FFFF00")
                 list_reason.append("Invalid dimension")
                 invalid_count += 1
@@ -5188,7 +5094,8 @@ def update_vector(request):
                     if feat.size > 0:
                         product.product_image_1_vector = feat.tolist()
                         product.save()
-                except:
+                except Exception as e:
+                    logger.exception("Unhandled exception: %s", e)
                     pass
             
             if get_product_image_2 != None and get_product_image_2 != 'null' and get_product_image_2 != '':
@@ -5197,7 +5104,8 @@ def update_vector(request):
                     if feat.size > 0:
                         product.product_image_2_vector = feat.tolist()
                         product.save()
-                except:
+                except Exception as e:
+                    logger.exception("Unhandled exception: %s", e)
                     pass
 
             if get_product_image_3 != None and get_product_image_3 != 'null' and get_product_image_3 != '':
@@ -5206,7 +5114,8 @@ def update_vector(request):
                     if feat.size > 0:
                         product.product_image_3_vector = feat.tolist()
                         product.save()
-                except:
+                except Exception as e:
+                    logger.exception("Unhandled exception: %s", e)
                     pass
 
             if get_product_image_4 != None and get_product_image_4 != 'null' and get_product_image_4 != '':
@@ -5216,7 +5125,8 @@ def update_vector(request):
                         product.product_image_4_vector = feat.tolist()
                         product.save()
                 
-                except:
+                except Exception as e:
+                    logger.exception("Unhandled exception: %s", e)
                     pass
 
 
@@ -5226,7 +5136,8 @@ def update_vector(request):
                     if feat.size > 0:
                         product.product_image_5_vector = feat.tolist()
                         product.save()
-                except:
+                except Exception as e:
+                    logger.exception("Unhandled exception: %s", e)
                     pass
 
             if get_product_image_6 != None and get_product_image_6 != 'null' and get_product_image_6 != '':
@@ -5235,7 +5146,8 @@ def update_vector(request):
                     if feat.size > 0:
                         product.product_image_6_vector = feat.tolist()
                         product.save()
-                except:
+                except Exception as e:
+                    logger.exception("Unhandled exception: %s", e)
                     pass
 
             if get_product_image_7 != None and get_product_image_7 != 'null' and get_product_image_7 != '':
@@ -5244,7 +5156,8 @@ def update_vector(request):
                     if feat.size > 0:
                         product.product_image_7_vector = feat.tolist()
                         product.save()
-                except:
+                except Exception as e:
+                    logger.exception("Unhandled exception: %s", e)
                     pass
 
             if get_product_image_8 != None and get_product_image_8 != 'null' and get_product_image_8 != '':
@@ -5253,7 +5166,8 @@ def update_vector(request):
                     if feat.size > 0:
                         product.product_image_8_vector = feat.tolist()
                         product.save()
-                except:
+                except Exception as e:
+                    logger.exception("Unhandled exception: %s", e)
                     pass
 
         res={
@@ -5334,6 +5248,7 @@ def product_verification_update(request):
     return HttpResponse(json_data, content_type= 'application/json', status=200)
 
 @csrf_exempt
+@admin_token_required
 def pending_product_verification_list_admin(request):
     try:
         if request.body:
@@ -5392,6 +5307,7 @@ def pending_product_verification_list_admin(request):
 
 
 @csrf_exempt
+@admin_token_required
 def yuwi_go_product_list_admin(request):
     try:
         if request.body:
@@ -5484,55 +5400,14 @@ def subcategory_wise_product_list(request):
         ip_address = python_data.get('ip_address')
         user_id = python_data.get('user_id')
 
-        try:
-            if currencyCode not in [None,'','null']:
-                country = models.CountryWithCurrency.objects.filter(currency_code = currencyCode).first().country_name
-            elif countryCallingCode not in [None,'','null']:
-                country = models.CountryWithCurrency.objects.filter(country_calling_code = countryCallingCode).first().country_name
-                
-            elif user_id:
-                user = models.CustomerDetail.objects.get(id = user_id)
-                countryCode = user.countryCode
-
-                if models.CountryWithCurrency.objects.filter(country_calling_code = countryCode).exists():
-                    country = models.CountryWithCurrency.objects.get(country_calling_code = countryCode).country_name
-                else:
-                    if country not in [None,'','null']:
-                        country = country
-                    else:
-                        try:
-                            response = requests.get(f'https://ipapi.co/{ip_address}/json/')
-                            response = response.json()
-                            country = response.get("country_name")
-                            # print("response====>",response)
-
-                            if country in [None,'','null']:
-                                country = "Egypt"
-
-                        except Exception as e:
-                            # print("Errroooorrr----->",e)
-                            country = "Egypt"
-                        
-
-            else:
-                if country in [None,'','null']:
-                    try:
-                        response = requests.get(f'https://ipapi.co/{ip_address}/json/')
-                        response = response.json()
-                        country = response.get("country_name")
-                        # print("response====>",response)
-
-                        if country in [None,'','null']:
-                            country = "Egypt"
-
-                    except Exception as e:
-                        # print("Errroooorrr----->",e)
-                        country = "Egypt"
-                else:
-                    country = country
-        except Exception as e:
-            # print("Error-=-=-=--->",e)
-            country = 'Egypt'
+        country = resolve_customer_country(
+            currency_code=currencyCode,
+            country_calling_code=countryCallingCode,
+            user_id=user_id,
+            country=country,
+            ip_address=ip_address,
+            default_country='Egypt',
+        )
 
         subcategory = python_data.get('subcategory')
         subcategory_list = models.ProductDetail.objects.filter(subcategory = subcategory, status = 'Active')
@@ -5797,7 +5672,8 @@ def variant_update(request):
                 get_product = models.ProductDetail.objects.get(id = get_variant.product.id)
                 get_product.price = smallest_price
                 get_product.save()
-            except:
+            except Exception as e:
+                logger.exception("Unhandled exception: %s", e)
                 pass
 
             res = {
@@ -5845,6 +5721,7 @@ def vendor_variant_update(request):
 
 
 @csrf_exempt
+@admin_token_required
 def all_product_model_variant_list_admin(request):
     if request.method == "POST":
         product_model_variant_list = models.ProductDetail.objects.all().order_by('-id')

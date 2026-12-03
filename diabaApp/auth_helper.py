@@ -42,6 +42,78 @@ def generate_tokens_for_customer(customer):
         'expires_in': ACCESS_TOKEN_LIFETIME_DAYS * 86400
     }
 
+def generate_tokens_for_admin(admin):
+    """Generates an access token and refresh token pair for an admin user."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    access_payload = {
+        'admin_id': admin.id,
+        'email': str(admin.email),
+        'role': 'admin',
+        'token_type': 'access',
+        'iat': now,
+        'exp': now + datetime.timedelta(days=ACCESS_TOKEN_LIFETIME_DAYS)
+    }
+
+    refresh_payload = {
+        'admin_id': admin.id,
+        'role': 'admin',
+        'token_type': 'refresh',
+        'iat': now,
+        'exp': now + datetime.timedelta(days=REFRESH_TOKEN_LIFETIME_DAYS)
+    }
+
+    access_token = jwt.encode(access_payload, settings.SECRET_KEY, algorithm=JWT_ALGORITHM)
+    refresh_token = jwt.encode(refresh_payload, settings.SECRET_KEY, algorithm=JWT_ALGORITHM)
+
+    return {
+        'access_token': access_token,
+        'refresh_token': refresh_token,
+        'expires_in': ACCESS_TOKEN_LIFETIME_DAYS * 86400
+    }
+
+
+def _generate_role_tokens(role, id_key, user_id, email=None):
+    """Shared helper to generate access and refresh JWTs for non-customer roles."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    access_payload = {
+        id_key: user_id,
+        'role': role,
+        'token_type': 'access',
+        'iat': now,
+        'exp': now + datetime.timedelta(days=ACCESS_TOKEN_LIFETIME_DAYS),
+    }
+    if email:
+        access_payload['email'] = str(email)
+
+    refresh_payload = {
+        id_key: user_id,
+        'role': role,
+        'token_type': 'refresh',
+        'iat': now,
+        'exp': now + datetime.timedelta(days=REFRESH_TOKEN_LIFETIME_DAYS),
+    }
+    return {
+        'access_token': jwt.encode(access_payload, settings.SECRET_KEY, algorithm=JWT_ALGORITHM),
+        'refresh_token': jwt.encode(refresh_payload, settings.SECRET_KEY, algorithm=JWT_ALGORITHM),
+        'expires_in': ACCESS_TOKEN_LIFETIME_DAYS * 86400,
+    }
+
+
+def generate_tokens_for_vendor(vendor):
+    """Generates an access token and refresh token pair for a vendor."""
+    return _generate_role_tokens('vendor', 'vendor_id', vendor.id, email=vendor.email)
+
+
+def generate_tokens_for_agent(agent):
+    """Generates an access token and refresh token pair for a chat agent."""
+    return _generate_role_tokens('chat_agent', 'agent_id', agent.id, email=agent.email)
+
+
+def generate_tokens_for_influencer(influencer):
+    """Generates an access token and refresh token pair for an influencer."""
+    return _generate_role_tokens('influencer', 'influencer_id', influencer.id, email=influencer.email)
+
 def decode_token(token):
     """Decodes and validates a JWT token."""
     try:
@@ -153,12 +225,151 @@ def optional_customer_token(view_func):
     wrapped.__doc__ = view_func.__doc__
     return wrapped
 
+def get_authenticated_admin(request, allow_body_fallback=True):
+    """
+    Returns (admin, error_dict)
+    - If valid Bearer token with admin_id provided, returns (admin, None)
+    - If token invalid/expired, returns (None, error_info)
+    - If no token provided and allow_body_fallback is True, checks 'admin' / 'admin_id' in request data
+    """
+    token = get_token_from_request(request)
+    if token:
+        decoded = decode_token(token)
+        if 'error' in decoded:
+            return None, decoded
+
+        admin_id = decoded.get('admin_id')
+        if not admin_id:
+            return None, {'error': 'invalid_token', 'message': 'Admin token required'}
+
+        try:
+            admin = models.AdminDetail.objects.filter(id=admin_id, status='Active').first()
+            if admin:
+                return admin, None
+            return None, {'error': 'admin_not_found', 'message': 'Admin account not found or inactive'}
+        except Exception as e:
+            return None, {'error': 'db_error', 'message': str(e)}
+
+    if not allow_body_fallback:
+        return None, None
+
+    adm_id = None
+    if request.method == 'GET':
+        adm_id = request.GET.get('admin') or request.GET.get('admin_id')
+    else:
+        try:
+            body = request.body
+            if body:
+                import json
+                try:
+                    data = json.loads(body)
+                    adm_id = data.get('admin') or data.get('admin_id')
+                except Exception:
+                    adm_id = request.POST.get('admin') or request.POST.get('admin_id')
+        except Exception:
+            pass
+
+    if adm_id:
+        try:
+            admin = models.AdminDetail.objects.filter(id=adm_id, status='Active').first()
+            if admin:
+                return admin, None
+        except Exception:
+            pass
+
+    return None, None
+
+def admin_token_required(view_func):
+    """Decorator to strictly enforce a valid Admin Bearer access token."""
+    def wrapped(request, *args, **kwargs):
+        admin, err = get_authenticated_admin(request, allow_body_fallback=False)
+        if err:
+            return JsonResponse({
+                'status': False,
+                'message': err.get('message', 'Authentication failed'),
+                'code': err.get('error', 'unauthorized')
+            }, status=401)
+
+        if not admin:
+            return JsonResponse({
+                'status': False,
+                'message': 'Admin authentication required. Please include Authorization: Bearer <access_token>',
+                'code': 'missing_token'
+            }, status=401)
+
+        request.admin = admin
+        request.admin_id = admin.id
+        return view_func(request, *args, **kwargs)
+    wrapped.__name__ = view_func.__name__
+    wrapped.__doc__ = view_func.__doc__
+    return wrapped
+
+def optional_admin_token(view_func):
+    """Decorator for Dual-Mode admin endpoints: populates request.admin if token provided, else None."""
+    def wrapped(request, *args, **kwargs):
+        admin, err = get_authenticated_admin(request)
+        request.admin = admin
+        request.admin_id = admin.id if admin else None
+        return view_func(request, *args, **kwargs)
+    wrapped.__name__ = view_func.__name__
+    wrapped.__doc__ = view_func.__doc__
+    return wrapped
+
+
+def _make_role_token_required(role, id_key, model_cls, request_attr, id_attr, active_only=True):
+    """Factory for strict role-based Bearer token decorators."""
+    def decorator(view_func):
+        def wrapped(request, *args, **kwargs):
+            token = get_token_from_request(request)
+            if not token:
+                return JsonResponse({
+                    'status': False,
+                    'message': f'{role} authentication required. Please include Authorization: Bearer <access_token>',
+                    'code': 'missing_token'
+                }, status=401)
+            decoded = decode_token(token)
+            if 'error' in decoded:
+                return JsonResponse({
+                    'status': False,
+                    'message': decoded.get('message', 'Authentication failed'),
+                    'code': decoded.get('error', 'unauthorized')
+                }, status=401)
+            obj_id = decoded.get(id_key)
+            if not obj_id or decoded.get('role') != role:
+                return JsonResponse({
+                    'status': False,
+                    'message': f'{role} token required',
+                    'code': 'invalid_token'
+                }, status=401)
+            qs = model_cls.objects.filter(id=obj_id)
+            if active_only and hasattr(model_cls, 'status'):
+                qs = qs.filter(status='Active')
+            obj = qs.first()
+            if not obj:
+                return JsonResponse({
+                    'status': False,
+                    'message': f'{role} account not found or inactive',
+                    'code': f'{role}_not_found'
+                }, status=401)
+            setattr(request, request_attr, obj)
+            setattr(request, id_attr, obj.id)
+            return view_func(request, *args, **kwargs)
+        wrapped.__name__ = view_func.__name__
+        wrapped.__doc__ = view_func.__doc__
+        return wrapped
+    return decorator
+
+
+vendor_token_required = _make_role_token_required('vendor', 'vendor_id', models.VendorDetail, 'vendor', 'vendor_id')
+agent_token_required = _make_role_token_required('chat_agent', 'agent_id', models.ChatAgentDetail, 'agent', 'agent_id')
+influencer_token_required = _make_role_token_required('influencer', 'influencer_id', models.InfluencerDetail, 'influencer', 'influencer_id')
+
 @csrf_exempt
 def token_refresh_api(request):
     """
     POST /api/token_refresh/
     Body: {"refresh_token": "<refresh_token>"}
-    Returns a new access_token and refresh_token pair.
+    Returns a new access_token and refresh_token pair (supports both customer and admin tokens).
     """
     if request.method != 'POST':
         return JsonResponse({'status': False, 'message': 'POST method required'}, status=405)
@@ -194,6 +405,40 @@ def token_refresh_api(request):
             'message': 'Provided token is not a refresh token.',
             'code': 'invalid_token_type'
         }, status=400)
+
+    if decoded.get('role') == 'admin' or decoded.get('admin_id'):
+        admin_id = decoded.get('admin_id')
+        admin = models.AdminDetail.objects.filter(id=admin_id, status='Active').first()
+        if not admin:
+            return JsonResponse({
+                'status': False,
+                'message': 'Admin associated with refresh token not found or inactive.',
+                'code': 'admin_not_found'
+            }, status=404)
+        tokens = generate_tokens_for_admin(admin)
+        return JsonResponse({
+            'status': True,
+            'message': 'Access token refreshed successfully.',
+            'data': tokens
+        }, status=200)
+
+    if decoded.get('role') == 'vendor' or decoded.get('vendor_id'):
+        vendor = models.VendorDetail.objects.filter(id=decoded.get('vendor_id'), status='Active').first()
+        if not vendor:
+            return JsonResponse({'status': False, 'message': 'Vendor associated with refresh token not found or inactive.', 'code': 'vendor_not_found'}, status=404)
+        return JsonResponse({'status': True, 'message': 'Access token refreshed successfully.', 'data': generate_tokens_for_vendor(vendor)}, status=200)
+
+    if decoded.get('role') == 'chat_agent' or decoded.get('agent_id'):
+        agent = models.ChatAgentDetail.objects.filter(id=decoded.get('agent_id'), status='Active').first()
+        if not agent:
+            return JsonResponse({'status': False, 'message': 'Chat agent associated with refresh token not found or inactive.', 'code': 'agent_not_found'}, status=404)
+        return JsonResponse({'status': True, 'message': 'Access token refreshed successfully.', 'data': generate_tokens_for_agent(agent)}, status=200)
+
+    if decoded.get('role') == 'influencer' or decoded.get('influencer_id'):
+        influencer = models.InfluencerDetail.objects.filter(id=decoded.get('influencer_id')).first()
+        if not influencer:
+            return JsonResponse({'status': False, 'message': 'Influencer associated with refresh token not found.', 'code': 'influencer_not_found'}, status=404)
+        return JsonResponse({'status': True, 'message': 'Access token refreshed successfully.', 'data': generate_tokens_for_influencer(influencer)}, status=200)
         
     customer_id = decoded.get('customer_id')
     customer = models.CustomerDetail.objects.filter(id=customer_id).first()

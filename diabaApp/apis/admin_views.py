@@ -7,6 +7,8 @@ import io
 import math, random , calendar
 from datetime import datetime, timedelta
 from django.conf import settings
+from django.contrib.auth.hashers import make_password
+import secrets
 from django.db.models import Sum, Count, F, Q, ExpressionWrapper,  OuterRef, Subquery
 from django.db.models.functions import Cast, TruncMonth, Coalesce, ExtractMonth, Round, TruncDate
 from django.db.models.fields import FloatField
@@ -27,9 +29,11 @@ from PIL import Image
 from io import BytesIO
 import os 
 from diabaApp.serializer import AdminDetailSerializer, AdminModuleRightsDetailSerializer, AdminCountrySerializer
+from diabaApp.auth_helper import admin_token_required
 
 
 @csrf_exempt
+@admin_token_required
 def sub_admin_register(request):
     if request.method == 'POST':
         python_data = JSONParser().parse(io.BytesIO(request.body))
@@ -61,10 +65,10 @@ def sub_admin_register(request):
                 mobileNumber = mobileNumber,
                 name = name,
                 userType_id = role_id,
-                password = password,
+                password = make_password(password) if password else None,
                 status = 'Inactive',
                 created_at = datetime.now()
-            ).save()
+            )
 
             
             try:
@@ -104,6 +108,7 @@ def sub_admin_register(request):
 
 
 @csrf_exempt
+@admin_token_required
 def sub_admin_update(request):
     if request.method == 'POST':
         python_data = JSONParser().parse(io.BytesIO(request.body))
@@ -121,7 +126,8 @@ def sub_admin_update(request):
             sub_admin_update.countryCode =python_data.get('countryCode', sub_admin_update.countryCode)
             sub_admin_update.mobileNumber =python_data.get('mobileNumber', sub_admin_update.mobileNumber)
             sub_admin_update.name =python_data.get('name', sub_admin_update.name)
-            sub_admin_update.password =python_data.get('password', sub_admin_update.password)
+            if password not in [None, '', 'null']:
+                sub_admin_update.password = make_password(password)
             sub_admin_update.status = python_data.get('status', sub_admin_update.status)
             sub_admin_update.save()
         
@@ -138,6 +144,7 @@ def sub_admin_update(request):
 
 
 @csrf_exempt
+@admin_token_required
 def sub_admin_list(request):
     if request.method == "POST":
         admin_list = models.AdminDetail.objects.filter(userType__roleName = 'subadmin').order_by('-id')
@@ -151,6 +158,7 @@ def sub_admin_list(request):
 
 
 @csrf_exempt
+@admin_token_required
 def sub_admin_module_rights_update(request):
     if request.method =="POST":
         python_data = JSONParser().parse(io.BytesIO(request.body))
@@ -537,6 +545,7 @@ def sub_admin_module_rights_update(request):
 
 
 @csrf_exempt
+@admin_token_required
 def sub_admin_module_rights_list(request):
     if request.method =="POST":
         python_data = JSONParser().parse(io.BytesIO(request.body))
@@ -549,6 +558,7 @@ def sub_admin_module_rights_list(request):
         return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status = 200)
 
 @csrf_exempt
+@admin_token_required
 def sub_admin_module_rights(request):
     if request.method =="POST":
         python_data = JSONParser().parse(io.BytesIO(request.body))
@@ -564,6 +574,7 @@ def sub_admin_module_rights(request):
 
 
 @csrf_exempt
+@admin_token_required
 def sub_admin_status_update(request):
     if request.method == "POST":
         python_data = JSONParser().parse(io.BytesIO(request.body))
@@ -594,6 +605,7 @@ def sub_admin_status_update(request):
 
 
 @csrf_exempt
+@admin_token_required
 def sub_admin_delete(request):
     if request.method == "POST":
         python_data = JSONParser().parse(io.BytesIO(request.body))
@@ -615,16 +627,20 @@ def sub_admin_delete(request):
 
 
 @csrf_exempt
+@admin_token_required
 def subadmin_credentials_resend(request):
     if request.method == 'POST':
         python_data = JSONParser().parse(io.BytesIO(request.body))
         id = python_data.get('id')
         if models.AdminDetail.objects.filter(id = id).exists():
             sub_admin = models.AdminDetail.objects.get(id = id)
+            temp_password = secrets.token_urlsafe(8)[:10]
+            sub_admin.password = make_password(temp_password)
+            sub_admin.save(update_fields=['password'])
             try:
                 context = {
                     'subadmin_email':sub_admin.email,
-                    'subadmin_password': sub_admin.password, 
+                    'subadmin_password': temp_password, 
                     'subadmin_name':sub_admin.name,
                     'current_year':datetime.now().year
                     }
@@ -652,6 +668,7 @@ def subadmin_credentials_resend(request):
 
 
 @csrf_exempt
+@admin_token_required
 def country_list_admin(request):
     if request.method == "POST":
         country = models.Country.objects.all()

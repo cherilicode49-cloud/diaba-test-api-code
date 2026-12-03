@@ -1,7 +1,72 @@
 from diabaApp import models
+from django.core.cache import cache
 import logging
+import requests
 
 logger = logging.getLogger(__name__)
+
+
+def get_country_from_ip(ip_address, default="Egypt"):
+    """Resolve country name from IP address with caching and a short timeout."""
+    if not ip_address or str(ip_address).strip() in ["", "null", "None"]:
+        return default
+
+    ip_str = str(ip_address).strip()
+    cache_key = f"ip_country_{ip_str}"
+    cached = cache.get(cache_key)
+    if cached:
+        return cached
+
+    try:
+        resp = requests.get(f"https://ipapi.co/{ip_str}/json/", timeout=2).json()
+        if not resp.get("error"):
+            country_name = resp.get("country_name") or default
+            cache.set(cache_key, country_name, 86400)
+            return country_name
+    except Exception as e:
+        logger.warning("IP geolocation lookup failed for %s: %s", ip_str, e)
+
+    return default
+
+
+def resolve_customer_country(
+    currency_code=None,
+    country_calling_code=None,
+    user_id=None,
+    country=None,
+    ip_address=None,
+    default_country="Egypt",
+):
+    """
+    Centralized country resolution preserving existing fallback order:
+    currency_code -> country_calling_code -> customer's countryCode -> explicit country -> IP lookup -> default.
+    """
+    empty_vals = (None, "", "null", "None")
+    try:
+        if currency_code not in empty_vals:
+            c_obj = models.CountryWithCurrency.objects.filter(currency_code=currency_code).first()
+            if c_obj and c_obj.country_name:
+                return c_obj.country_name
+
+        if country_calling_code not in empty_vals:
+            c_obj = models.CountryWithCurrency.objects.filter(country_calling_code=country_calling_code).first()
+            if c_obj and c_obj.country_name:
+                return c_obj.country_name
+
+        if user_id not in empty_vals:
+            user = models.CustomerDetail.objects.filter(id=user_id).first()
+            if user and user.countryCode not in empty_vals:
+                c_obj = models.CountryWithCurrency.objects.filter(country_calling_code=user.countryCode).first()
+                if c_obj and c_obj.country_name:
+                    return c_obj.country_name
+
+        if country not in empty_vals:
+            return country
+
+        return get_country_from_ip(ip_address, default=default_country)
+    except Exception as e:
+        logger.exception("Error resolving customer country: %s", e)
+        return country if country not in empty_vals else default_country
 
 def track_user_activity(
     action_type,

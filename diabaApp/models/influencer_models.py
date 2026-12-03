@@ -11,7 +11,7 @@ class InfluencerDetail(models.Model):
     commission  = models.CharField(verbose_name='Commission', null=True)
     country = models.CharField(max_length=50, blank=True, null=True)      
     prefer_currency = models.CharField(max_length=50, blank=True, null=True)      
-    password = models.CharField(max_length=50, blank=True, null=True, verbose_name='password')
+    password = models.CharField(max_length=255, blank=True, null=True, verbose_name='password')
     status = models.CharField(max_length=10, verbose_name="is User Active", default='Active', null= True)
     created_at = models.CharField(max_length=100, verbose_name="created at", null= True)
     

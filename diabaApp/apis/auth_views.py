@@ -9,12 +9,14 @@ from datetime import datetime, timedelta
 from django.template.loader import get_template
 from django.core.mail import send_mail
 from django.conf import settings
+from django.contrib.auth.hashers import check_password, make_password
 import json
 from django.http import JsonResponse
 
 import  requests
 from diabaApp.serializer import AdminDetailSerializer, AdminModuleRightsDetailSerializer, CustomerDetailSerializer, VendorDetailSerializer, \
     ChatAgentDetailSerializer
+from diabaApp.utils import get_country_from_ip, resolve_customer_country
 
 
 @csrf_exempt
@@ -30,9 +32,17 @@ def admin_login(request):
         check_email = models.AdminDetail.objects.filter(email = email, status='Active').count()
 
         if check_email == 1:
-            check_password = models.AdminDetail.objects.filter(email = email, password = password).count()
-            if check_password == 1:
-                get_user = models.AdminDetail.objects.get(email = email)
+            get_user = models.AdminDetail.objects.filter(email=email, status='Active').first()
+            is_valid_password = False
+            if get_user and get_user.password and password:
+                if check_password(password, get_user.password):
+                    is_valid_password = True
+                elif get_user.password == password:
+                    # Auto-upgrade legacy plain-text password to hashed password
+                    is_valid_password = True
+                    get_user.password = make_password(password)
+
+            if is_valid_password:
                 get_user.lastLoginDate = date_time
                 get_user.save()
                 user_serialiser = AdminDetailSerializer(get_user).data
@@ -41,9 +51,15 @@ def admin_login(request):
                 rights_serialiser = AdminModuleRightsDetailSerializer(admin_rights, many=True).data
 
 
+                from diabaApp.auth_helper import generate_tokens_for_admin
+                tokens = generate_tokens_for_admin(get_user)
+
                 res = {
                     'data':user_serialiser,
-                    'rights':rights_serialiser      
+                    'rights':rights_serialiser,
+                    'token': tokens['access_token'],
+                    'access_token': tokens['access_token'],
+                    'refresh_token': tokens['refresh_token'],
                     }
                 json_data = JSONRenderer().render(res)
                 return HttpResponse(json_data, content_type= 'application/json', status=200)
@@ -108,21 +124,12 @@ def customer_login(request):
                 customer = models.CustomerDetail.objects.get(mobileNumber = mobileNumber, countryCode= countryCode)
                 
                 if countryCode not in [None,'','null']:
-                    if models.CountryWithCurrency.objects.filter(country_calling_code = countryCode).exists():
-                        country = models.CountryWithCurrency.objects.get(country_calling_code = countryCode).country_name
-                    else:
-                        try:
-                            if country in [None,'','null']:
-                                response = requests.get(f'https://ipapi.co/{ip_address}/json/')
-                                response = response.json()
-
-                                if not response.get('error'):
-                                    country = response.get("country_name")
-                                # print("response====>",response)
-
-                        except Exception as e:
-                            print("Errroooorrr----->",e)
-                            # country = "Egypt"
+                    country = resolve_customer_country(
+                        country_calling_code=countryCode,
+                        country=country,
+                        ip_address=ip_address,
+                        default_country=None,
+                    )
 
                 if customer.country != country and country not in [None,'','null']:
                     customer.country = country
@@ -185,17 +192,12 @@ def customer_register(request):
         country = python_data.get('country',None)
 
         if countryCode not in [None,'','null']:
-            if models.CountryWithCurrency.objects.filter(country_calling_code = countryCode).exists():
-                country = models.CountryWithCurrency.objects.get(country_calling_code = countryCode).country_name
-            else:
-                try:
-                    response = requests.get(f'https://ipapi.co/{ip_address}/json/')
-                    response = response.json()
-                    country = response.get("country_name",None)
-                    # print("response====>",response)
-                except Exception as e:
-                    print("Errroooorrr----->",e)
-                    # country = "Egypt"
+            country = resolve_customer_country(
+                country_calling_code=countryCode,
+                country=None,
+                ip_address=ip_address,
+                default_country=None,
+            )
         
         now = datetime.now()
         date_time = now.strftime('%Y-%m-%d, %H:%M:%S')
@@ -416,22 +418,8 @@ def social_login(request):
         email_verify = models.CustomerDetail.objects.filter(email = email).count()
 
         if email_verify == 0:
-            try:
-                if country in [None,'','null']:
-                    response = requests.get(f'https://ipapi.co/{ip_address}/json/')
-                    response = response.json()
-
-                    if not response.get('error'):
-                        country = response.get("country_name")
-
-                    print("response====>",response)
-
-                # if country in [None,'','null']:
-                #     country = "Egypt"
-
-            except Exception as e:
-                print("Errroooorrr----->",e)
-                # country = "Egypt"
+            if country in [None,'','null']:
+                country = get_country_from_ip(ip_address, default=None)
 
             customer = models.CustomerDetail.objects.create(
                 email=email, 
@@ -489,23 +477,10 @@ def social_login(request):
 
             if customer.ip_address != ip_address:
                 if country in [None,'','null']:
-                    try:
-                        response = requests.get(f'https://ipapi.co/{ip_address}/json/')
-                        response = response.json()
-
-                        if not response.get('error'):
-                            country = response.get("country_name",None)
-
-
-                        print("response====>",response)
-
-                        if country not in [None,'','null']:
-                            customer.country = country
-                            customer.ip_address = ip_address
-
-                    except Exception as e:
-                        print("Errroooorrr----->",e)
-                        # country = "Egypt"
+                    country = get_country_from_ip(ip_address, default=None)
+                    if country not in [None,'','null']:
+                        customer.country = country
+                        customer.ip_address = ip_address
 
             # customer.name= python_data.get('name', customer.name) 
             customer.social_token= python_data.get('social_token', customer.social_token) 
@@ -571,9 +546,16 @@ def vendor_login(request):
         if check_email == 1:
             check_activation = models.VendorDetail.objects.filter(email = email, status = 'Active').count()
             if check_activation == 1:
-                check_password = models.VendorDetail.objects.filter(email = email, password = password).count()
-                if check_password == 1:
-                    get_user = models.VendorDetail.objects.get(email = email)
+                get_user = models.VendorDetail.objects.filter(email=email, status='Active').first()
+                is_valid = False
+                if get_user and get_user.password and password:
+                    if check_password(password, get_user.password):
+                        is_valid = True
+                    elif get_user.password == password:
+                        is_valid = True
+                        get_user.password = make_password(password)
+
+                if is_valid:
                     get_user.lastLoginDate = date_time
                     get_user.save()
                     user_serialiser = VendorDetailSerializer(get_user).data
@@ -584,18 +566,23 @@ def vendor_login(request):
                         login = models.VendorLoginHistory.objects.create(
                             email = email,
                             login_time = date_time
-                        ).save()
+                        )
                     else:
                         first_time_login = False
                         login = models.VendorLoginHistory.objects.create(
                             email = email,
                             login_time = date_time
-                        ).save()
+                        )
 
+                    from diabaApp.auth_helper import generate_tokens_for_vendor
+                    tokens = generate_tokens_for_vendor(get_user)
                     res = {
                         'data':user_serialiser,
                         "first_time_login":first_time_login,
-                        'role':'vendor'        
+                        'role':'vendor',
+                        'token': tokens['access_token'],
+                        'access_token': tokens['access_token'],
+                        'refresh_token': tokens['refresh_token'],
                         }
                     json_data = JSONRenderer().render(res)
                     return HttpResponse(json_data, content_type= 'application/json', status=200)
@@ -665,7 +652,7 @@ def vendor_register(request):
                     document_type = python_data.get('document_type', None),
                     document = python_data.get('document', None),
                     website = python_data.get('website'),
-                    password = password,
+                    password = make_password(password),
                     status = 'Active',
                     is_verify = 'pending',
                     created_at = date_time
@@ -738,15 +725,28 @@ def chat_agent_login(request):
         check_email = models.ChatAgentDetail.objects.filter(email = email).count()
 
         if check_email == 1:
-            check_password = models.ChatAgentDetail.objects.filter(email = email, password = password).count()
-            if check_password == 1:
-                get_user = models.ChatAgentDetail.objects.get(email = email)
+            get_user = models.ChatAgentDetail.objects.filter(email=email).first()
+            is_valid = False
+            if get_user and get_user.password and password:
+                if check_password(password, get_user.password):
+                    is_valid = True
+                elif get_user.password == password:
+                    is_valid = True
+                    get_user.password = make_password(password)
+
+            if is_valid:
                 get_user.lastLoginDate = datetime.now()
                 get_user.save()
                 user_serialiser = ChatAgentDetailSerializer(get_user).data
 
+                from diabaApp.auth_helper import generate_tokens_for_agent
+                tokens = generate_tokens_for_agent(get_user)
                 res = {
-                    'data':user_serialiser        
+                    'data':user_serialiser,
+                    'role':'chat_agent',
+                    'token': tokens['access_token'],
+                    'access_token': tokens['access_token'],
+                    'refresh_token': tokens['refresh_token'],
                     }
                 json_data = JSONRenderer().render(res)
                 return HttpResponse(json_data, content_type= 'application/json', status=200)
@@ -797,7 +797,7 @@ def chat_agent_register(request):
                 name = name,
                 userType_id = role_id,
                 agent_type = agent_type,
-                password = password,
+                password = make_password(password),
                 is_verified = False,
                 status = 'Active',
                 created_at = datetime.now()
@@ -848,16 +848,27 @@ def influencer_login(request):
         password = python_data.get('password')
         
         if models.InfluencerDetail.objects.filter(email = email).exists():
-            check_user = models.InfluencerDetail.objects.filter(email = email, password = password).count()
-            print(check_user, 'check_user')
-            
-            if check_user == 1:
-                
-                user = models.InfluencerDetail.objects.get(email = email, password = password)
+            user = models.InfluencerDetail.objects.filter(email=email).first()
+            is_valid = False
+            if user and user.password and password:
+                if check_password(password, user.password):
+                    is_valid = True
+                elif user.password == password:
+                    is_valid = True
+                    user.password = make_password(password)
+                    user.save(update_fields=['password'])
+
+            if is_valid:
+                from diabaApp.auth_helper import generate_tokens_for_influencer
+                tokens = generate_tokens_for_influencer(user)
                 user_id = user.id
                 res={
                     'message':'Login Successfully.',
-                    'influencer_id':user_id
+                    'influencer_id':user_id,
+                    'role':'influencer',
+                    'token': tokens['access_token'],
+                    'access_token': tokens['access_token'],
+                    'refresh_token': tokens['refresh_token'],
                 }
                 return JsonResponse(res, content_type= 'application/json', status=200)
             else:
@@ -903,7 +914,7 @@ def influencer_register(request):
                 countryCode = countryCode,
                 mobileNumber = mobileNumber,
                 name = name,
-                password = password,
+                password = make_password(password),
                 commission = commission,
                 country = country,
                 status = 'Active',

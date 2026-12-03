@@ -14,6 +14,7 @@ import uuid
 from decimal import Decimal
 
 from diabaApp.serializer import CustomerWalletSerializer, WalletTransactionSerializer
+from diabaApp.auth_helper import admin_token_required
 
 
 def get_all_currency_rates():
@@ -627,6 +628,7 @@ def calculate_wallet_redemption(request):
 
 
 @csrf_exempt
+@admin_token_required
 def admin_customer_wallet_list(request):
     """
     Admin View: Lists all customer wallets, balances, and platform total liabilities.

@@ -15,6 +15,7 @@ import requests
 from django.template.loader import get_template
 from django.core.mail import send_mail
 from diabaApp.serializer import VendorTransactionSerializer, OrderTransactionSerializer, VendorPaymentTrackerSerializer
+from diabaApp.auth_helper import admin_token_required
 
 BASE_URL = settings.BASE_URL
 IMAGE_URL = settings.IMAGE_URL
@@ -68,6 +69,7 @@ def vendor_transaction_list(request):
 
 
 @csrf_exempt
+@admin_token_required
 def vendor_transaction_list_admin(request):
     if request.method == "POST":
         python_data = JSONParser().parse(io.BytesIO(request.body))
@@ -98,6 +100,7 @@ def all_vendor_transaction_list(request):
         return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status=200)
 
 @csrf_exempt
+@admin_token_required
 def all_transaction_list_admin(request):
     if request.method =="POST":
         python_data = JSONParser().parse(io.BytesIO(request.body))

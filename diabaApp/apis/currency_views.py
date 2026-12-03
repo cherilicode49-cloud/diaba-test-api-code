@@ -1,3 +1,4 @@
+import logging
 from django.views.decorators.csrf import csrf_exempt
 from diabaApp import models
 from rest_framework.renderers import JSONRenderer
@@ -15,6 +16,8 @@ import requests
 from django.template.loader import get_template
 from django.core.mail import send_mail
 from diabaApp.serializer import AdminCountryWithCurrencyListSerializer, AdminCurrencyConverterSerializer
+from diabaApp.auth_helper import admin_token_required
+logger = logging.getLogger(__name__)
 
 BASE_URL = settings.BASE_URL
 IMAGE_URL = settings.IMAGE_URL
@@ -80,6 +83,7 @@ def create_countrywithcurrency(request):
 
 
 @csrf_exempt
+@admin_token_required
 def countrywithcurrency_list_admin(request):
     if request.method == "POST":
         countrywithcurrency_list = models.CountryWithCurrency.objects.all().order_by('-id')
@@ -195,7 +199,8 @@ def delete_countrywithcurrency(request):
             }
             return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status = 200)
 
-        except:
+        except Exception as e:
+            logger.exception("Unhandled exception: %s", e)
             res = {
                 'message':'Country Does not Exist'
             }
@@ -229,7 +234,8 @@ def update_countrywithcurrency_price_by(request):
                     get_countrywithcurrency.status = 'Active'
                     get_countrywithcurrency.save()
 
-            except:
+            except Exception as e:
+                logger.exception("Unhandled exception: %s", e)
                 res = {
                     'message':'Few Price has not updated due to server issue'
                 }

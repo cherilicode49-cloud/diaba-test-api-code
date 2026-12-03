@@ -15,6 +15,7 @@ import requests
 from django.template.loader import get_template
 from django.core.mail import send_mail
 from diabaApp.serializer import BannerContentSerializer
+from diabaApp.auth_helper import admin_token_required
 
 BASE_URL = settings.BASE_URL
 IMAGE_URL = settings.IMAGE_URL
@@ -124,6 +125,7 @@ def banner_create_update(request):
     )
 
 @csrf_exempt
+@admin_token_required
 def banner_list_admin(request):
 
     if request.method == "POST":

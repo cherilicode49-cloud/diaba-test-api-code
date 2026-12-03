@@ -1,3 +1,4 @@
+import logging
 from django.views.decorators.csrf import csrf_exempt
 from diabaApp import models
 from rest_framework.renderers import JSONRenderer
@@ -23,6 +24,8 @@ from django.utils import timezone
 from django.db.models import Max, Min
 
 from diabaApp.serializer import ProductDetailSerializer, CustomerDetailSerializer, OrderDetailExportSerializer, VendorDetailSerializer
+from diabaApp.auth_helper import admin_token_required
+logger = logging.getLogger(__name__)
 
 BASE_URL = settings.BASE_URL
 IMAGE_URL = settings.IMAGE_URL
@@ -116,11 +119,13 @@ def calculate_shipping_cost(
 
 
 @csrf_exempt
+@admin_token_required
 def export_product_list(request):
     if request.method == "POST":
         try:
             python_data = JSONParser().parse(io.BytesIO(request.body))
-        except:
+        except Exception as e:
+            logger.exception("Unhandled exception: %s", e)
             python_data = {}
     
         # print("python_data--all_product_list--->", python_data)
@@ -242,11 +247,13 @@ def export_product_list(request):
 
 
 @csrf_exempt
+@admin_token_required
 def export_customer_list(request):
     # if request.method == "POST":
         try:
             python_data = JSONParser().parse(io.BytesIO(request.body))
-        except:
+        except Exception as e:
+            logger.exception("Unhandled exception: %s", e)
             python_data = {}
     
         # print("python_data--all_product_list--->", python_data)
@@ -328,6 +335,7 @@ def export_customer_list(request):
         
 
 @csrf_exempt
+@admin_token_required
 def export_order_list_admin(request):
     if request.method == 'POST':
         python_data = JSONParser().parse(io.BytesIO(request.body))
@@ -404,6 +412,7 @@ def export_order_list_admin(request):
         
 
 @csrf_exempt
+@admin_token_required
 def export_vendor_list(request):
     if request.method == "POST":        
         list_data = []

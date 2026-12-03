@@ -94,7 +94,7 @@ class AdminDetailSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = models.AdminDetail
-        fields = '__all__'
+        exclude = ['password']
 
 
 
@@ -102,7 +102,7 @@ class ChatAgentDetailSerializer(serializers.ModelSerializer):
     role = serializers.ReadOnlyField(source='userType.roleName')
     class Meta:
         model = models.ChatAgentDetail
-        fields = ['id','email','countryCode','mobileNumber','userType','name','lastLoginDate','OTP','password','status','created_at','role','agent_type','is_verified']
+        fields = ['id','email','countryCode','mobileNumber','userType','name','lastLoginDate','OTP','status','created_at','role','agent_type','is_verified']
 
 class VendorDetailSerializer(serializers.ModelSerializer):   
     category_name = serializers.ReadOnlyField(source='category.category')

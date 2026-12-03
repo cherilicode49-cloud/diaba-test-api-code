@@ -19,6 +19,8 @@ from diabaApp.serializer import AppDynamicSettingSerializer, InquirySettingSeria
     IntroBannerSerializer, AppVersionSettingSerializer
 from django.db.models.functions import Random
 from django.core.cache import cache
+from diabaApp.utils import resolve_customer_country
+from diabaApp.auth_helper import admin_token_required
 
 BASE_URL = settings.BASE_URL
 IMAGE_URL = settings.IMAGE_URL
@@ -56,6 +58,7 @@ def app_setting(request):
 
 
 @csrf_exempt
+@admin_token_required
 def admin_app_dynamic_setting(request):
     if request.method in ["POST", "GET"]:
         setting = models.AppDynamicSetting.objects.all().first()
@@ -154,6 +157,7 @@ def app_dyanmic_setting_update(request):
 
 
 @csrf_exempt
+@admin_token_required
 def inquiry_setting(request):
     """
     Unified API for InquirySetting module (Singleton pattern - exactly one record).
@@ -289,53 +293,14 @@ def app_dashboard(request):
     except (ValueError, TypeError):
         page_number = 1
 
-    try:
-        if currencyCode not in [None, '', 'null']:
-            c_obj = models.CountryWithCurrency.objects.filter(currency_code=currencyCode).first()
-            if c_obj:
-                country = c_obj.country_name
-        elif countryCallingCode not in [None, '', 'null']:
-            c_obj = models.CountryWithCurrency.objects.filter(country_calling_code=countryCallingCode).first()
-            if c_obj:
-                country = c_obj.country_name
-        elif user_id:
-            user = models.CustomerDetail.objects.filter(id=user_id).first()
-            if user:
-                countryCode = user.countryCode
-                c_obj = models.CountryWithCurrency.objects.filter(country_calling_code=countryCode).first()
-                if c_obj:
-                    country = c_obj.country_name
-                elif country in [None, '', 'null']:
-                    if ip_address:
-                        cached_ip_country = cache.get(f"ip_country_{ip_address}")
-                        if cached_ip_country:
-                            country = cached_ip_country
-                        else:
-                            try:
-                                resp = requests.get(f'https://ipapi.co/{ip_address}/json/', timeout=1.5).json()
-                                country = resp.get("country_name") or "Egypt"
-                                cache.set(f"ip_country_{ip_address}", country, 86400)
-                            except Exception:
-                                country = "Egypt"
-                    else:
-                        country = "Egypt"
-        else:
-            if country in [None, '', 'null']:
-                if ip_address:
-                    cached_ip_country = cache.get(f"ip_country_{ip_address}")
-                    if cached_ip_country:
-                        country = cached_ip_country
-                    else:
-                        try:
-                            resp = requests.get(f'https://ipapi.co/{ip_address}/json/', timeout=1.5).json()
-                            country = resp.get("country_name") or "Egypt"
-                            cache.set(f"ip_country_{ip_address}", country, 86400)
-                        except Exception:
-                            country = "Egypt"
-                else:
-                    country = "Egypt"
-    except Exception:
-        country = 'Egypt'
+    country = resolve_customer_country(
+        currency_code=currencyCode,
+        country_calling_code=countryCallingCode,
+        user_id=user_id,
+        country=country,
+        ip_address=ip_address,
+        default_country='Egypt',
+    )
 
     page_record = 20
     last_row = page_record * page_number
@@ -764,6 +729,7 @@ def app_version_check(request):
 
 
 @csrf_exempt
+@admin_token_required
 def admin_app_versions(request):
     """
     App Version Settings Management (Admin).

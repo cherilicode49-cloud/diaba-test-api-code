@@ -19,7 +19,7 @@ class AdminDetail(models.Model):
     name = models.CharField(max_length=200, verbose_name="Name", null=True)
     lastLoginDate  = models.CharField(max_length=100, verbose_name='Last Login Date', null=True)
     OTP = models.CharField(max_length=50, blank=True, null=True, verbose_name='OTP')
-    password = models.CharField(max_length=50, blank=True, null=True, verbose_name='password')
+    password = models.CharField(max_length=255, blank=True, null=True, verbose_name='password')
     status = models.CharField(max_length=10, verbose_name="is User Active", default='Active', null= True)
     created_at = models.CharField(max_length=100, verbose_name="created at", null= True)
      
@@ -50,7 +50,7 @@ class ChatAgentDetail(models.Model):
     is_verified = models.BooleanField(verbose_name='Is Verified', null=True, blank=True, default=False)
     lastLoginDate  = models.DateTimeField(max_length=100, verbose_name='Last Login Date', null=True, blank=True)
     OTP = models.CharField(max_length=50, blank=True, null=True, verbose_name='OTP')
-    password = models.CharField(max_length=50, blank=True, null=True, verbose_name='password')
+    password = models.CharField(max_length=255, blank=True, null=True, verbose_name='password')
     status = models.CharField(max_length=10, verbose_name="is User Active", default='Active', null= True, blank=True)
     created_at = models.DateTimeField(max_length=100, verbose_name="created at", null= True, blank=True)
      

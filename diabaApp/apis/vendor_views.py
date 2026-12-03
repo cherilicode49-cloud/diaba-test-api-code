@@ -1,3 +1,4 @@
+import logging
 from django.views.decorators.csrf import csrf_exempt
 from diabaApp import models
 from rest_framework.renderers import JSONRenderer
@@ -21,6 +22,9 @@ import  requests
 from diabaApp.serializer import VendorDetailSerializer, ProductDetailSerializer, ProductModelSerializer, AdminProductModelVariantSerializer, \
     VendorProductPriceSerializer, AdminProductDataSerializer, AdminProductModelDataSerializer, VendorProductvariantSerializer, \
     VendorDataSerializer, VendorProductDataSerializer, ProductSearchSerializer
+from diabaApp.auth_helper import admin_token_required
+
+logger = logging.getLogger(__name__)
 
 
 @csrf_exempt
@@ -203,6 +207,7 @@ def vendor_detail(request):
 
 
 @csrf_exempt
+@admin_token_required
 def vendor_detail_admin(request):
     if request.method == 'POST':
         python_data = JSONParser().parse(io.BytesIO(request.body))
@@ -219,6 +224,7 @@ def vendor_detail_admin(request):
 
 
 @csrf_exempt
+@admin_token_required
 def vendor_product_admin(request):
     if request.method == 'POST':
         python_data = JSONParser().parse(io.BytesIO(request.body))
@@ -578,7 +584,8 @@ def vendor_monthly_user(request):
             json_data = request.body
             stream = io.BytesIO(json_data)
             python_data = JSONParser().parse(stream)
-        except:
+        except Exception as e:
+            logger.exception("Unhandled exception: %s", e)
             res={
                 "message":"Send Me atleast Year with value None/null in Payload"
             }

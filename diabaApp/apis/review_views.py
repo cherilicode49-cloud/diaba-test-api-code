@@ -15,6 +15,7 @@ import requests
 from django.template.loader import get_template
 from django.core.mail import send_mail
 from diabaApp.serializer import ProductReviewSerializer
+from diabaApp.auth_helper import admin_token_required
 BASE_URL = settings.BASE_URL
 IMAGE_URL = settings.IMAGE_URL
 
@@ -43,6 +44,7 @@ def review_create(request):
 
 
 @csrf_exempt
+@admin_token_required
 def review_create_admin(request):
     if request.method == "POST":
         python_data = JSONParser().parse(io.BytesIO(request.body))
@@ -64,6 +66,7 @@ def review_create_admin(request):
 
 
 @csrf_exempt
+@admin_token_required
 def product_review_list_admin(request):
     if request.method == "POST":
         python_data = JSONParser().parse(io.BytesIO(request.body))

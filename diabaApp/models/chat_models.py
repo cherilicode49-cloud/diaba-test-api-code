@@ -10,7 +10,7 @@ class ChatRoom(models.Model):
     user = models.ForeignKey(CustomerDetail,verbose_name = 'User', null=True, blank = True, on_delete=models.CASCADE)
     admin = models.ForeignKey(AdminDetail, verbose_name = 'Admin', null=True, blank = True, on_delete=models.SET_NULL)
     chat_agent = models.ForeignKey(ChatAgentDetail, verbose_name = 'Chat Agent', null=True, blank = True, on_delete=models.CASCADE)
-    room = models.CharField(verbose_name='Room ID', null=True, blank=True)
+    room = models.CharField(verbose_name='Room ID', null=True, blank=True, db_index=True)
     note = models.CharField(verbose_name='Note', null=True, blank=True)
     priority = models.CharField(verbose_name='Priority', null=True, blank=True, default="Normal")
     is_resolved = models.CharField(verbose_name='Is Resolved', null=True, blank=True, default = False)
@@ -38,7 +38,7 @@ class ChatConversion(models.Model):
     file_type = models.CharField(verbose_name='File Type', null=True, blank=True)
 
     create_at = models.DateTimeField(verbose_name="Created At", null=True, blank=True)
-    status = models.CharField(verbose_name='Status', null=True, blank=True, default='Unseen')
+    status = models.CharField(verbose_name='Status', null=True, blank=True, default='Unseen', db_index=True)
     is_deleted = models.BooleanField(verbose_name='Is Deleted', default=False)
     deleted_at = models.DateTimeField(verbose_name="Deleted At", null=True, blank=True)
     deleted_by = models.CharField(verbose_name="Deleted By", max_length=50, null=True, blank=True)

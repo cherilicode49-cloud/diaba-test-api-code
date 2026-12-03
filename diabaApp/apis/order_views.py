@@ -34,6 +34,7 @@ from diabaApp.serializer import ProductOrderDetailOrderSerializer, OrderDetailSe
     ProductOrderDetailSerializer, ProductReviewSerializer, VendorOrderDetailSerializer, VendorOrderTrackingSerializer, \
     WarehouseDetailSerializer, VendorOrderDataSerializer, OrderTrackingSerializer, PromocodeDetailSerializer, OrderInquiryDataSerializer
 from diabaApp.utils import track_user_activity
+from diabaApp.auth_helper import admin_token_required
 
 
 def _handle_order_promocodes_and_commissions(order, promocodes_input, currency_name, original_total_amount, original_amount_paid, date_time=None):
@@ -1251,6 +1252,7 @@ def inquiry_order_create(request):
 
 
 @csrf_exempt
+@admin_token_required
 def all_order_list_admin(request):
     if request.method == 'POST':
         try:
@@ -1385,6 +1387,7 @@ def all_order_list_admin(request):
 
 
 @csrf_exempt
+@admin_token_required
 def all_order_list_admin_inquiry(request):
     if request.method == 'POST':
         python_data = JSONParser().parse(io.BytesIO(request.body))
@@ -1610,6 +1613,7 @@ def vendor_order_list_vendor(request):
 
 
 @csrf_exempt
+@admin_token_required
 def order_detail_admin(request):
     if request.method == 'POST':
         python_data = JSONParser().parse(io.BytesIO(request.body))
@@ -1749,6 +1753,7 @@ def order_detail_admin(request):
 
 
 @csrf_exempt
+@admin_token_required
 def vendor_order_assign(request):
     if request.method == 'POST':
         python_data = JSONParser().parse(io.BytesIO(request.body))
@@ -1853,6 +1858,7 @@ def vendor_order_assign(request):
 
 
 @csrf_exempt
+@admin_token_required
 def warehouse_order_assign(request):
     if request.method == 'POST':
         python_data = JSONParser().parse(io.BytesIO(request.body))
@@ -2037,6 +2043,7 @@ def vendor_variant_order_status_update(request):
 
 
 @csrf_exempt
+@admin_token_required
 def order_delete_admin(request):
     if request.method == "POST":
         python_data = JSONParser().parse(io.BytesIO(request.body))

@@ -1,3 +1,4 @@
+import logging
 from django.views.decorators.csrf import csrf_exempt
 from diabaApp import models
 from rest_framework.renderers import JSONRenderer
@@ -27,6 +28,7 @@ from PIL import Image
 from io import BytesIO
 import os 
 from diabaApp.serializer import DailyPriceSerializer
+logger = logging.getLogger(__name__)
 
 
 
@@ -69,7 +71,8 @@ def file_update_test(request):
 
                             setattr(save_data, field_name, content)  # dynamic assignment
                             save_data.save()
-                    except:
+                    except Exception as e:
+                        logger.exception("Unhandled exception: %s", e)
                         pass 
                 
         res = {
@@ -110,7 +113,8 @@ def model_file_update_test(request):
 
                         setattr(save_data, field_name, content)  # dynamic assignment
                         save_data.save()
-                except:
+                except Exception as e:
+                    logger.exception("Unhandled exception: %s", e)
                     pass
         res = {
                 'message':'File save '
@@ -150,7 +154,8 @@ def variant_file_update_test(request):
                         save_data.save()
                         count += 1
                         print(count, 'count')
-                except:
+                except Exception as e:
+                    logger.exception("Unhandled exception: %s", e)
                     pass
         res = {
                 'message':'File save',

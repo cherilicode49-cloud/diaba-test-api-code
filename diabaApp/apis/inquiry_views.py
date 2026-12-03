@@ -24,6 +24,7 @@ from django.utils import timezone
 
 from diabaApp.serializer import ProductInquirySerializer, VendorDelayNoteSerializer, VendorDetailExistsInDelayNote
 from diabaApp.apis.wallet_views import get_all_currency_rates, convert_to_usd, calculate_locked_values
+from diabaApp.auth_helper import admin_token_required
 
 BASE_URL = settings.BASE_URL
 IMAGE_URL = settings.IMAGE_URL
@@ -324,6 +325,7 @@ def product_inquiry_status_update(request):
         return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status = 200)
 
 @csrf_exempt
+@admin_token_required
 def export_product_inquiry_list(request):
     if request.method == "POST":
         python_data = JSONParser().parse(io.BytesIO(request.body))

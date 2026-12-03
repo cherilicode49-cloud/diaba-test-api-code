@@ -1,3 +1,4 @@
+import logging
 from django.views.decorators.csrf import csrf_exempt
 from diabaApp import models
 from rest_framework.renderers import JSONRenderer
@@ -12,6 +13,8 @@ from django.db.models.functions import Cast, TruncMonth, Coalesce, ExtractMonth,
 from django.db.models.fields import FloatField
 from django.contrib.postgres.aggregates import ArrayAgg
 from django.db.models import Q, F, Count, Case, Sum, When, IntegerField, Value, OuterRef, Subquery, ExpressionWrapper, CharField, FloatField
+from diabaApp.auth_helper import admin_token_required
+logger = logging.getLogger(__name__)
 
 
 
@@ -53,7 +56,8 @@ def dashboard_order_status_graph(request):
             json_data = request.body
             stream = io.BytesIO(json_data)
             python_data = JSONParser().parse(stream)
-        except:
+        except Exception as e:
+            logger.exception("Unhandled exception: %s", e)
             res={
                 "message":"Send Me atleast last_record with value None/null in Payload"
             }
@@ -177,7 +181,8 @@ def monthly_dashboard_revenue_graph(request):
         try:
             python_data = JSONParser().parse(io.BytesIO(request.body))
 
-        except:
+        except Exception as e:
+            logger.exception("Unhandled exception: %s", e)
             res={
                 "message":"Send Me atleast Year with value None/null in Payload"
             }
@@ -220,8 +225,8 @@ def dashboard_platform_module_count(request):
         modules_list = []
 
         agent_count = models.ChatAgentDetail.objects.filter(status="Active").count()
-        currency_converter_count = models.CurrencyConverter.objects.filter(status="Active").count() + 1
-        total_bank_details_count = models.CountryWiseBankDetail.objects.filter(status="Active").count()
+        currency_converter_count = models.CurrencyConverter.objects.count() + 1
+        total_bank_details_count = models.CountryWiseBankDetail.objects.count()
         category_count = models.CategoryDetail.objects.filter(status="Active").count()
         subcategory_count = models.SubCategoryDetail.objects.filter(status="Active").count()
         super_subcategory_count = models.SuperSubCategoryDetail.objects.filter(status="Active").count()
@@ -230,7 +235,7 @@ def dashboard_platform_module_count(request):
         chat_room_count = models.ChatRoom.objects.filter(status="Active").count()
 
         
-        modules_list.append(
+        modules_list.extend([
             {
                 "module_name":"Chat Agent",
                 "count":agent_count
@@ -267,7 +272,7 @@ def dashboard_platform_module_count(request):
                 "module_name":"Chat Room",
                 "count":chat_room_count
             },
-        )
+        ])
 
         res={
             "modules_list":modules_list
@@ -281,7 +286,8 @@ def dashboard_currencry_exchange_rate_base(request):
         try:
             python_data = JSONParser().parse(io.BytesIO(request.body))
 
-        except:
+        except Exception as e:
+            logger.exception("Unhandled exception: %s", e)
             res={
                 "message":"Send Me atleast base_currency with value None/null in Payload"
             }
@@ -296,7 +302,8 @@ def dashboard_currencry_exchange_rate_base(request):
         get_base_rate = 0
         try:
             get_base_rate = models.CurrencyConverter.objects.filter(currency_code=base_currency).values_list('system_rate', flat=True).first()
-        except:
+        except Exception as e:
+            logger.exception("Unhandled exception: %s", e)
             res={
                 "message":"Base currency not found"
             }
@@ -314,6 +321,7 @@ def dashboard_currencry_exchange_rate_base(request):
 
 
 @csrf_exempt
+@admin_token_required
 def app_admin_counts(request):
     if request.method == "POST":
         total_vendors = models.VendorDetail.objects.all().count()
@@ -358,7 +366,8 @@ def product_monthly_addition_graph(request):
             json_data = request.body
             stream = io.BytesIO(json_data)
             python_data = JSONParser().parse(stream)
-        except:
+        except Exception as e:
+            logger.exception("Unhandled exception: %s", e)
             res={
                 "message":"Send Me atleast Year with value None/null in Payload"
             }
@@ -524,7 +533,8 @@ def order_monthly_analysis(request):
             json_data = request.body
             stream = io.BytesIO(json_data)
             python_data = JSONParser().parse(stream)
-        except:
+        except Exception as e:
+            logger.exception("Unhandled exception: %s", e)
             res={
                 "message":"Send Me atleast Year with value None/null in Payload"
             }
@@ -687,7 +697,8 @@ def monthly_customer_analysis(request):
             json_data = request.body
             stream = io.BytesIO(json_data)
             python_data = JSONParser().parse(stream)
-        except:
+        except Exception as e:
+            logger.exception("Unhandled exception: %s", e)
             res={
                 "message":"Send Me atleast Year with value None/null in Payload"
             }

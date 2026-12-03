@@ -12,6 +12,7 @@ from django.db.models.functions import Cast, TruncMonth, Coalesce, ExtractMonth,
 from django.db.models.fields import FloatField
 from firebase_admin import messaging
 from django.http import JsonResponse
+from django.contrib.auth.hashers import check_password, make_password
 
 import requests
 from django.template.loader import get_template
@@ -33,16 +34,27 @@ def influencer_login(request):
         password = python_data.get('password')
         
         if models.InfluencerDetail.objects.filter(email = email).exists():
-            check_user = models.InfluencerDetail.objects.filter(email = email, password = password).count()
-            print(check_user, 'check_user')
-            
-            if check_user == 1:
-                
-                user = models.InfluencerDetail.objects.get(email = email, password = password)
+            user = models.InfluencerDetail.objects.filter(email=email).first()
+            is_valid = False
+            if user and user.password and password:
+                if check_password(password, user.password):
+                    is_valid = True
+                elif user.password == password:
+                    is_valid = True
+                    user.password = make_password(password)
+                    user.save(update_fields=['password'])
+
+            if is_valid:
+                from diabaApp.auth_helper import generate_tokens_for_influencer
+                tokens = generate_tokens_for_influencer(user)
                 user_id = user.id
                 res={
                     'message':'Login Successfully.',
-                    'influencer_id':user_id
+                    'influencer_id':user_id,
+                    'role':'influencer',
+                    'token': tokens['access_token'],
+                    'access_token': tokens['access_token'],
+                    'refresh_token': tokens['refresh_token'],
                 }
                 return JsonResponse(res, content_type= 'application/json', status=200)
             else:

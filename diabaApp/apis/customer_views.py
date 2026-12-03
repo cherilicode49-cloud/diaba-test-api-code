@@ -20,8 +20,9 @@ import numpy as np
 import  requests
 from diabaApp.serializer import CustomerDetailSerializer, CustomerAddressDetailSerializer, OrderDetailDataSerializer, \
     ProductOrderDetailSerializer, CartDetailSerializer, WishlistDetailSerializer
-from diabaApp.utils import track_user_activity
+from diabaApp.utils import track_user_activity, resolve_customer_country
 from diabaApp.apis.wallet_views import compute_customer_locked_balances, get_all_currency_rates
+from diabaApp.auth_helper import admin_token_required
 
 
 @csrf_exempt
@@ -201,6 +202,7 @@ def customer_detail(request):
 
 
 @csrf_exempt
+@admin_token_required
 def customer_detail_admin(request):
     json_data = request.body
     stream = io.BytesIO(json_data)
@@ -245,6 +247,7 @@ def customer_detail_admin(request):
         return HttpResponse(json_data, content_type= 'application/json', status=200)
 
 @csrf_exempt
+@admin_token_required
 def customer_list_admin(request):
     if request.method == "POST":
         python_data = JSONParser().parse(io.BytesIO(request.body))
@@ -434,54 +437,13 @@ def customer_wishlist_cart_list(request):
         ip_address = python_data.get('ip_address')
         promocode = python_data.get('promocode')
 
-        try:
-            if currencyCode not in [None,'','null']:
-                country = models.CountryWithCurrency.objects.filter(currency_code = currencyCode).first().country_name
-                # print("country--->",country)
-
-            elif customer:
-                user = models.CustomerDetail.objects.get(id = customer)
-                countryCode = user.countryCode
-
-                if models.CountryWithCurrency.objects.filter(country_calling_code = countryCode).exists():
-                    country = models.CountryWithCurrency.objects.get(country_calling_code = countryCode).country_name
-                else:
-                    if country not in [None,'','null']:
-                        country = country
-                    else:
-                        try:
-                            response = requests.get(f'https://ipapi.co/{ip_address}/json/')
-                            response = response.json()
-                            country = response.get("country_name")
-                            # print("response====>",response)
-
-                            if country in [None,'','null']:
-                                country = "Egypt"
-
-                        except Exception as e:
-                            # print("Errroooorrr----->",e)
-                            country = "Egypt"
-                        
-
-            else:
-                if country in [None,'','null']:
-                    try:
-                        response = requests.get(f'https://ipapi.co/{ip_address}/json/')
-                        response = response.json()
-                        country = response.get("country_name")
-                        # print("response====>",response)
-
-                        if country in [None,'','null']:
-                            country = "Egypt"
-
-                    except Exception as e:
-                        # print("Errroooorrr----->",e)
-                        country = "Egypt"
-                else:
-                    country = country
-        except Exception as e:
-            # print("Error-=-=-=--->",e)
-            country = 'Egypt'
+        country = resolve_customer_country(
+            currency_code=currencyCode,
+            user_id=customer,
+            country=country,
+            ip_address=ip_address,
+            default_country='Egypt',
+        )
             
 
         # Determine early if this is a USD cart (used throughout)
