@@ -140,12 +140,12 @@ def get_token_from_request(request):
         return request.GET.get('token')
     return None
 
-def get_authenticated_customer(request):
+def get_authenticated_customer(request, allow_body_fallback=True):
     """
     Returns (customer, error_dict)
     - If valid Bearer token provided, returns (customer, None)
     - If token invalid/expired, returns (None, error_info)
-    - If no token provided, checks fallback 'customer' id in request data
+    - If no token provided and allow_body_fallback is True, checks fallback 'customer' id in request data
     """
     token = get_token_from_request(request)
     if token:
@@ -161,6 +161,9 @@ def get_authenticated_customer(request):
             return None, {'error': 'customer_not_found', 'message': 'Customer account not found'}
         except Exception as e:
             return None, {'error': 'db_error', 'message': str(e)}
+
+    if not allow_body_fallback:
+        return None, None
             
     # Check backwards compatible customer ID
     cust_id = None
@@ -213,6 +216,30 @@ def customer_token_required(view_func):
     wrapped.__name__ = view_func.__name__
     wrapped.__doc__ = view_func.__doc__
     return wrapped
+
+def strict_customer_token_required(view_func):
+    """Decorator to strictly enforce a valid Customer Bearer access token (no body fallback)."""
+    def wrapped(request, *args, **kwargs):
+        customer, err = get_authenticated_customer(request, allow_body_fallback=False)
+        if err:
+            return JsonResponse({
+                'status': False,
+                'message': err.get('message', 'Authentication failed'),
+                'code': err.get('error', 'unauthorized')
+            }, status=401)
+        if not customer:
+            return JsonResponse({
+                'status': False,
+                'message': 'Authentication required. Please include Authorization: Bearer <access_token>',
+                'code': 'missing_token'
+            }, status=401)
+        request.customer = customer
+        request.customer_id = customer.id
+        return view_func(request, *args, **kwargs)
+    wrapped.__name__ = view_func.__name__
+    wrapped.__doc__ = view_func.__doc__
+    return wrapped
+
 
 def optional_customer_token(view_func):
     """Decorator for Dual-Mode endpoints: populates request.customer if token provided, else None."""

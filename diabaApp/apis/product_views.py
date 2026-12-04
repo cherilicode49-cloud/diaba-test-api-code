@@ -36,6 +36,7 @@ from PIL import Image
 logger = logging.getLogger(__name__)
 from io import BytesIO
 from diabaApp.utils import track_user_activity, get_country_from_ip, resolve_customer_country
+from diabaApp.services.search_service import smart_product_search
 
 from django.contrib.postgres.search import TrigramSimilarity
 from diabaApp.auth_helper import admin_token_required
@@ -51,7 +52,7 @@ from diabaApp.serializer import ProductDetailSerializer, ProductImageSerializer,
     ProductModelVariantSerializerAdmin, VendorProductPriceSerializer, ProductModelVariantSerializer, ProductReviewSerializer, \
     PaymentCargoSliderSerializer, ImportantNoteSerializer, ProductDetailAppSerializer, ProductDataSerializer, \
     ProductDetailAppSerializer, ProductDataSerializer, DummyTagProductNameFrenchSerializer, ProductSearchSerializer, DummyTagProductNameEnglishSerializer, \
-    ProductTagSearchSerializer, ProductNameSerializer, ProductCountrySerializer, ProductTagSerializer, RecentlyViewProductSerializer, AdminProductDetailSerializer
+    ProductTagSearchSerializer, ProductNameSerializer, ProductCountrySerializer, ProductTagSerializer, RecentlyViewProductSerializer, AdminProductDetailSerializer, WebProductDataSerializer
 
 SITE_MEDIA_BASE_URL = 'https://diaba-live.s3.amazonaws.com/'
 
@@ -1500,23 +1501,9 @@ def product_search(request):
         # )).order_by("priority", "product_name")
 
 
-        search_clean = search.replace(" ", "").lower()
-
-        product_list = (
-            models.ProductDetail.objects
-            .annotate(
-                clean_name=Lower(
-                    Replace('product_name', Value(' '), Value(''))
-                ),
-            )
-            .annotate(
-                similarity=TrigramSimilarity('clean_name', search_clean)
-            )
-            .filter(
-                similarity__gt=0.25,
-                status='Active'
-            )
-            .order_by('-similarity')
+        product_list = smart_product_search(
+            search,
+            base_queryset=models.ProductDetail.objects.filter(status='Active'),
         )
 
         product_serializer = ProductDataSerializer(product_list, many=True,context = {'country':country}).data
@@ -1535,292 +1522,38 @@ def get_product_result(
     search,
     country_name
 ):
-    search_query = Q()
-
-    search_query &= Q(available_country__id=country)
-
-    # -----------------------------
-    # TAG FILTER
-    # -----------------------------
-    if tag not in [None, '', 'null']:
-
-        if search_by == "Tag":
-
-            search_query &= Q(tag__id=tag)
-
-        elif search_by == "product_english":
-
-            product = models.ProductDetail.objects.filter(
-                id=tag
-            ).first()
-
-            if product:
-                search_query &= Q(
-                    product_name__unaccent__icontains=
-                    product.product_name
-                )
-
-        elif search_by == "product_french":
-
-            product = models.ProductDetail.objects.filter(
-                id=tag
-            ).first()
-
-            if product:
-                search_query &= Q(
-                    product_name_french__unaccent__icontains=
-                    product.product_name_french
-                )
-
-    search_clean = ""
-
-    if search not in [None, '', 'null']:
-        search = search.strip()
-        search_clean = search.replace(" ", "").lower()
-
-    products = models.ProductDetail.objects.annotate(
-
-        clean_product_name=Lower(
-            Replace('product_name', Value(' '), Value(''))
-        ),
-
-        clean_product_name_french=Lower(
-            Replace('product_name_french', Value(' '), Value(''))
-        ),
-
-        clean_refpro=Lower(
-            Replace('refpro', Value(' '), Value(''))
-        )
+    """Resolve matching products for product_search_by_tag without collapsing broad queries to 1 item."""
+    base_qs = models.ProductDetail.objects.filter(
+        available_country__id=country,
+        status='Active'
     )
+    has_search = search not in [None, '', 'null'] and str(search).strip() != ''
 
-    # -----------------------------
-    # SEARCH FILTER
-    # -----------------------------
-    # if search_clean:
+    if search_by == "Tag" and tag not in [None, '', 'null']:
+        tag_qs = base_qs.filter(tag__id=tag).distinct()
+        if has_search:
+            refined = smart_product_search(search, base_queryset=tag_qs)
+            result_qs = refined if refined.exists() else tag_qs
+        else:
+            result_qs = tag_qs
+    elif has_search:
+        result_qs = smart_product_search(search, base_queryset=base_qs)
+    elif tag not in [None, '', 'null']:
+        product = models.ProductDetail.objects.filter(id=tag).first()
+        if product and search_by == "product_french" and product.product_name_french:
+            result_qs = base_qs.filter(product_name_french__unaccent__icontains=product.product_name_french).distinct()
+        elif product and product.product_name:
+            result_qs = base_qs.filter(product_name__unaccent__icontains=product.product_name).distinct()
+        else:
+            result_qs = base_qs.none()
+    else:
+        result_qs = base_qs.none()
 
-    #     products = products.annotate(
-
-    #         similarity_name=TrigramSimilarity(
-    #             'product_name',
-    #             search
-    #         ),
-
-    #         similarity_name_french=TrigramSimilarity(
-    #             'product_name_french',
-    #             search
-    #         ),
-
-    #         similarity_refpro=TrigramSimilarity(
-    #             'refpro',
-    #             search
-    #         )
-    #     )
-
-    #     search_words = search.lower().split()
-
-    #     word_query = Q()
-
-    #     for word in search_words:
-
-    #         word_query |= Q(
-    #             product_name__unaccent__icontains=word
-    #         )
-
-    #         word_query |= Q(
-    #             product_name_french__unaccent__icontains=word
-    #         )
-
-    #         word_query |= Q(
-    #             refpro__unaccent__icontains=word
-    #         )
-
-    #     search_query &= (
-    #         word_query |
-    #         Q(similarity_name__gt=0.15) |
-    #         Q(similarity_name_french__gt=0.15) |
-    #         Q(similarity_refpro__gt=0.15)
-    #     )
-
-    if search_clean:
-
-        import re
-
-        normalized_search = re.sub(
-            r'(.)\1+',
-            r'\1',
-            search.lower()
-        )
-
-        products = products.annotate(
-
-            similarity_name=TrigramSimilarity(
-                'product_name',
-                normalized_search
-            ),
-
-            similarity_name_word=TrigramWordSimilarity(
-                normalized_search,
-                'product_name'
-            ),
-
-            similarity_name_french=TrigramSimilarity(
-                'product_name_french',
-                normalized_search
-            ),
-
-            similarity_name_french_word=TrigramWordSimilarity(
-                normalized_search,
-                'product_name_french'
-            ),
-
-            similarity_refpro=TrigramSimilarity(
-                'refpro',
-                normalized_search
-            ),
-
-            similarity_refpro_word=TrigramWordSimilarity(
-                normalized_search,
-                'refpro'
-            )
-
-        ).annotate(
-
-            best_similarity=Greatest(
-                'similarity_name',
-                'similarity_name_word',
-                'similarity_name_french',
-                'similarity_name_french_word',
-                'similarity_refpro',
-                'similarity_refpro_word'
-            )
-        )
-
-        search_words = normalized_search.split()
-
-        word_query = Q()
-
-        for word in search_words:
-
-            word_query |= Q(
-                product_name__unaccent__icontains=word
-            )
-
-            word_query |= Q(
-                product_name_french__unaccent__icontains=word
-            )
-
-            word_query |= Q(
-                refpro__unaccent__icontains=word
-            )
-
-        search_query &= (
-            word_query |
-            Q(best_similarity__gt=0.30)
-        )
-
-    tag_result = (
-        products
-        .filter(
-            search_query,
-            status='Active'
-        )
-        .distinct()
-        .order_by(
-            '-best_similarity',
-            'product_name'
-        )
-    )
-
-    tag_result_serializer = ProductSearchSerializer(
-        tag_result,
+    return ProductSearchSerializer(
+        result_qs,
         many=True,
         context={'country': country_name}
     ).data
-
-    # -----------------------------
-    # FALLBACK SEARCH
-    # -----------------------------
-    if not tag_result_serializer:
-
-        try:
-
-            tag_name = (
-                models.ProductTag.objects
-                .get(id=tag)
-                .tag
-            )
-
-            fallback_search = (
-                tag_name
-                .replace(" ", "")
-                .lower()
-            )
-
-            without_tag_result = (
-                products
-                .filter(
-                    (
-                        Q(
-                            clean_product_name__unaccent__icontains=
-                            fallback_search
-                        ) |
-                        Q(
-                            clean_product_name_french__unaccent__icontains=
-                            fallback_search
-                        ) |
-                        Q(
-                            clean_refpro__unaccent__icontains=
-                            fallback_search
-                        )
-                    ),
-                    available_country__id=country,
-                    status='Active'
-                )
-                .distinct()
-            )
-
-            tag_result_serializer = ProductSearchSerializer(
-                without_tag_result,
-                many=True,
-                context={
-                    'country': country_name
-                }
-            ).data
-
-        except Exception:
-
-            without_tag_result = (
-                products
-                .filter(
-                    (
-                        Q(
-                            clean_product_name__unaccent__icontains=
-                            search_clean
-                        ) |
-                        Q(
-                            clean_product_name_french__unaccent__icontains=
-                            search_clean
-                        ) |
-                        Q(
-                            clean_refpro__unaccent__icontains=
-                            search_clean
-                        )
-                    ),
-                    available_country__id=country,
-                    status='Active'
-                )
-                .distinct()
-            )
-
-            tag_result_serializer = ProductSearchSerializer(
-                without_tag_result,
-                many=True,
-                context={
-                    'country': country_name
-                }
-            ).data
-
-    return tag_result_serializer
 
 
 
@@ -1958,70 +1691,13 @@ def product_search_by_tag(request):
         # ENGLISH PRODUCT SEARCH
         # =====================================
 
-        product_queryset = (
-            models.ProductDetail.objects
-            .annotate(
-                similarity_name=TrigramWordSimilarity(
-                    search,
-                    'product_name'
-                ),
-
-                similarity_ref=TrigramWordSimilarity(
-                    search,
-                    'refpro'
-                ),
-
-                clean_product_name=Lower(
-                    Replace(
-                        Replace(
-                            Replace(
-                                'product_name',
-                                Value(' '),
-                                Value('')
-                            ),
-                            Value('-'),
-                            Value('')
-                        ),
-                        Value('_'),
-                        Value('')
-                    )
-                ),
-
-                clean_refpro=Lower(
-                    Replace(
-                        Replace(
-                            Replace(
-                                'refpro',
-                                Value(' '),
-                                Value('')
-                            ),
-                            Value('-'),
-                            Value('')
-                        ),
-                        Value('_'),
-                        Value('')
-                    )
-                ),
-            )
-            .annotate(
-                best_similarity=Greatest(
-                    'similarity_name',
-                    'similarity_ref'
-                )
-            )
-            .filter(
+        product_queryset = smart_product_search(
+            search,
+            base_queryset=models.ProductDetail.objects.filter(
                 available_country__id=country,
-                status='Active'
-            )
-            .filter(
-                Q(product_name__unaccent__icontains=search) |
-                Q(clean_product_name__icontains=search_clean) |
-                Q(refpro__unaccent__icontains=search) |
-                Q(clean_refpro__icontains=search_clean) |
-                Q(best_similarity__gt=0.10)
-            )
-            .distinct()
-            .order_by('-best_similarity', 'product_name')[:15]
+                status='Active',
+            ),
+            limit=15,
         )
 
         serializer = DummyTagProductNameEnglishSerializer(
@@ -2176,18 +1852,36 @@ def product_search_suggestion(request):
     if request.method == "POST":
         python_data = JSONParser().parse(io.BytesIO(request.body))
         search = python_data.get('search')
-        # print(search, 'search')
-        search_query = Q()
-        search_query &= Q(product_name__icontains = search, status='Active') | Q(product_name_french__icontains = search, status='Active') | Q(refpro__icontains = search, status='Active')
-        count_product_list = models.ProductDetail.objects.filter(search_query).count()
-        # print(count_product_list, 'count_product_list')
-        product_list = models.ProductDetail.objects.filter(search_query).distinct()[:15]
+        product_list = smart_product_search(
+            search,
+            base_queryset=models.ProductDetail.objects.filter(status='Active'),
+            limit=15,
+        )
         product_serializer = ProductNameSerializer(product_list, many=True).data
 
         res={
             'data':product_serializer
         }
         return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status=200)
+
+
+def _apply_product_added_from_filter(filter_condition, data):
+    """Apply optional product_added_from / added_from filter to a Q filter_condition."""
+    if not isinstance(data, dict):
+        return filter_condition
+    raw_val = data.get('product_added_from')
+    if raw_val in [None, '', 'null', 'undefined']:
+        raw_val = data.get('added_from')
+    if raw_val in [None, '', 'null', 'undefined']:
+        return filter_condition
+    cleaned = str(raw_val).strip()
+    if not cleaned or cleaned.lower() in ['all', 'null', 'undefined']:
+        return filter_condition
+    if cleaned.lower() in ['yuwi_go', 'yiwu_go']:
+        return filter_condition & (
+            Q(product_added_from__iexact='yuwi_go') | Q(product_added_from__iexact='yiwu_go')
+        )
+    return filter_condition & Q(product_added_from__iexact=cleaned)
 
 
 @csrf_exempt
@@ -2218,10 +1912,9 @@ def all_product_list(request):
     first_row = last_row - row_size
 
     category_name = python_data.get('category_name', None)
-    search_key = python_data.get('search_key', None)
+    search_key = python_data.get('search_key') or python_data.get('search')
     subcategory_name = python_data.get('subcategory_name', None)
     status = python_data.get('status', None)
-    product_added_from = python_data.get('product_added_from', None)
 
     filter_condition = Q(is_deleted=False)
 
@@ -2233,37 +1926,8 @@ def all_product_list(request):
     if subcategory_name not in [None, '', 'null']:
         filter_condition &= Q(subcategory__subcategory=subcategory_name)
 
-    # Search Filter
-    # if search_key not in [None, '', 'null']:
-    #     filter_condition &= (
-    #         Q(product_name__icontains=search_key) |
-    #         Q(refpro__icontains=search_key) |
-    #         Q(product_code__icontains=search_key) |
-    #         Q(product_name_french__icontains=search_key)
-    #     )
-    
-    # Search Filter
-    if search_key not in [None, '', 'null']:
-
-        search_words = search_key.strip().split()
-
-        search_query = Q()
-
-        for word in search_words:
-
-            search_query &= (
-                Q(product_name__unaccent__icontains=word) |
-                Q(refpro__unaccent__icontains=word) |
-                Q(product_code__unaccent__icontains=word) |
-                Q(product_name_french__unaccent__icontains=word)
-            )
-
-        filter_condition &= search_query
-
-
     # Product Added From Filter
-    if product_added_from not in [None, '', 'null']:
-        filter_condition &= Q(product_added_from=product_added_from)
+    filter_condition = _apply_product_added_from_filter(filter_condition, python_data)
 
     # Status Filter
     if status not in [None, '', 'null', 'undefined']:
@@ -2288,31 +1952,32 @@ def all_product_list(request):
         # Default behavior: Active Approved products
         query_filter = filter_condition & Q(product_verification='Approved')
 
-    # Counts
-    total_bulk_records = models.ProductDetail.objects.filter(
-        filter_condition,
-        status='bulk'
-    ).count()
+    # Apply smart search across base & filtered querysets when search_key is provided
+    has_search = search_key not in [None, '', 'null'] and str(search_key).strip() != ''
+    if has_search:
+        base_qs = smart_product_search(search_key, base_queryset=models.ProductDetail.objects.filter(filter_condition))
+        main_qs = smart_product_search(search_key, base_queryset=models.ProductDetail.objects.filter(query_filter))
+    else:
+        base_qs = models.ProductDetail.objects.filter(filter_condition)
+        main_qs = models.ProductDetail.objects.filter(query_filter).order_by('-id')
 
-    total_yuwi_go_records = models.ProductDetail.objects.filter(
-        filter_condition,
+    # Counts
+    total_bulk_records = base_qs.filter(status='bulk').count()
+
+    total_yuwi_go_records = base_qs.filter(
         Q(status='yuwi_go') | Q(status='yiwu_go') | Q(product_added_from='yuwi_go') | Q(product_added_from='yiwu_go')
     ).count()
 
-    total_active_records = models.ProductDetail.objects.filter(
-        filter_condition,
+    total_active_records = base_qs.filter(
         product_verification='Approved',
         status__iexact='Active'
     ).count()
 
-    total_inactive_records = models.ProductDetail.objects.filter(
-        filter_condition,
+    total_inactive_records = base_qs.filter(
         status__iexact='Inactive'
     ).count()
 
-    total_records = models.ProductDetail.objects.filter(
-        query_filter
-    ).count()
+    total_records = main_qs.count()
 
     total_pending_records = cache.get_or_set(
         'total_pending_product_records',
@@ -2332,9 +1997,7 @@ def all_product_list(request):
     )
 
     # Product List with select_related for related serializer lookups
-    all_product = models.ProductDetail.objects.filter(
-        query_filter
-    ).select_related('category', 'subcategory', 'vendor').order_by('-id')[first_row:last_row]
+    all_product = main_qs.select_related('category', 'subcategory', 'vendor')[first_row:last_row]
 
     all_product_list_p = list(all_product)
     product_ids = [p.id for p in all_product_list_p]
@@ -5199,6 +4862,7 @@ def all_bulk_product_list(request):
         filter_condition &= Q(category__category = category_name)
     if subcategory_name not in [None,'','null']:
         filter_condition &= Q(subcategory__subcategory = subcategory_name)
+    filter_condition = _apply_product_added_from_filter(filter_condition, python_data)
     if search_key not in [None,'','null']:
         filter_condition &= Q(product_name__icontains = search_key)|Q(refpro__icontains = search_key)
     
@@ -5277,6 +4941,8 @@ def pending_product_verification_list_admin(request):
     if subcategory_name not in [None, '', 'null']:
         filter_condition &= Q(subcategory__subcategory=subcategory_name)
 
+    filter_condition = _apply_product_added_from_filter(filter_condition, python_data)
+
     if search_key not in [None, '', 'null']:
         search_words = str(search_key).strip().split()
         search_query = Q()
@@ -5323,7 +4989,7 @@ def yuwi_go_product_list_admin(request):
     first_row = max(0, last_row - row_size)
 
     category_name = python_data.get('category_name', None)
-    search_key = python_data.get('search_key', None)
+    search_key = python_data.get('search_key') or python_data.get('search')
     subcategory_name = python_data.get('subcategory_name', None)
 
     filter_condition = Q(is_deleted=False) & (
@@ -5336,22 +5002,14 @@ def yuwi_go_product_list_admin(request):
     if subcategory_name not in [None, '', 'null']:
         filter_condition &= Q(subcategory__subcategory=subcategory_name)
 
-    if search_key not in [None, '', 'null']:
-        search_words = str(search_key).strip().split()
-        search_query = Q()
-        for word in search_words:
-            search_query &= (
-                Q(product_name__unaccent__icontains=word) |
-                Q(refpro__unaccent__icontains=word) |
-                Q(product_code__unaccent__icontains=word) |
-                Q(product_name_french__unaccent__icontains=word)
-            )
-        filter_condition &= search_query
+    base_qs = models.ProductDetail.objects.filter(filter_condition)
+    if search_key not in [None, '', 'null'] and str(search_key).strip() != '':
+        filtered_qs = smart_product_search(search_key, base_queryset=base_qs)
+    else:
+        filtered_qs = base_qs.order_by('-id')
 
-    total_count = models.ProductDetail.objects.filter(filter_condition).count()
-    all_product = models.ProductDetail.objects.filter(
-        filter_condition
-    ).select_related('category', 'subcategory', 'vendor').order_by('-id')[first_row:last_row]
+    total_count = filtered_qs.count()
+    all_product = filtered_qs.select_related('category', 'subcategory', 'vendor')[first_row:last_row]
 
     all_product_list_p = list(all_product)
     product_ids = [p.id for p in all_product_list_p]
@@ -5457,28 +5115,34 @@ def product_list_tag_result(request):
         tag_result_serializer = []
         base_country_query = Q()
 
-        if country not in [None, '', 'null'] and isinstance(country, int):
-            base_country_query &= Q(available_country__id=country)
+        try:
+            country_id = int(country) if country not in [None, '', 'null'] else None
+        except (ValueError, TypeError):
+            country_id = None
+
+        if country_id is not None:
+            base_country_query &= Q(available_country__id=country_id)
+
+            has_search_text = search not in [None, '', 'null'] and str(search).strip() != ''
 
             # =======================================================
             # TAG / SEARCH BY FILTER (FIXED & LINKED TO BASE QUERY)
             # =======================================================
             if tag not in [None, '', 'null']:
-                search_query = Q()  # Initialized to prevent NameError
-                
+                search_query = Q()
+
                 if search_by == "Tag":
                     search_query &= Q(tag__id=tag)
-                elif search_by == "product_english":
-                    product_obj = models.ProductDetail.objects.filter(id=tag).first()
-                    print(product_obj, 'product_obj')
-                    if product_obj:
-                        search_query &= Q(product_name__icontains=product_obj.product_name)
-                elif search_by == "product_french":
-                    product_obj = models.ProductDetail.objects.filter(id=tag).first()
-                    if product_obj and product_obj.product_name_french:
-                        search_query &= Q(product_name_french__icontains=product_obj.product_name_french)
-                
-                # Append the search_by filters directly to your country query
+                elif not has_search_text:
+                    if search_by == "product_english":
+                        product_obj = models.ProductDetail.objects.filter(id=tag).first()
+                        if product_obj:
+                            search_query &= Q(product_name__icontains=product_obj.product_name)
+                    elif search_by == "product_french":
+                        product_obj = models.ProductDetail.objects.filter(id=tag).first()
+                        if product_obj and product_obj.product_name_french:
+                            search_query &= Q(product_name_french__icontains=product_obj.product_name_french)
+
                 base_country_query &= search_query
 
             # =====================================
@@ -5495,52 +5159,10 @@ def product_list_tag_result(request):
             products = models.ProductDetail.objects.filter(base_country_query, status='Active')
 
             # =====================================
-            # STRICT TEXT & FUZZY SEARCH LOGIC
+            # SMART MULTI-FIELD & FUZZY SEARCH
             # =====================================
             if search_clean:
-                normalized_search = re.sub(r'(.)\1+', r'\1', search.lower())
-                search_words = normalized_search.split()
-
-                # 1. Build a strict keyword match (ALL words must match somewhere)
-                strict_text_query = Q()
-                for word in search_words:
-                    if len(word) <= 2 and not word.isdigit():
-                        continue  # Skip junk words like "du", "le"
-                    
-                    # Each individual word must hit name, french name, OR refpro
-                    word_match = (
-                        Q(product_name__unaccent__icontains=word) |
-                        Q(product_name_french__unaccent__icontains=word) |
-                        Q(refpro__unaccent__icontains=word)
-                    )
-                    
-                    if not strict_text_query:
-                        strict_text_query = word_match
-                    else:
-                        strict_text_query &= word_match  # AND condition forces all words to match
-
-                # 2. Add Trigram scoring metrics for ranking relevance
-                products = products.annotate(
-                    similarity_name=TrigramSimilarity('product_name', normalized_search),
-                    similarity_name_word=TrigramWordSimilarity(normalized_search, 'product_name'),
-                    similarity_name_french=TrigramSimilarity('product_name_french', normalized_search),
-                    similarity_name_french_word=TrigramWordSimilarity(normalized_search, 'product_name_french'),
-                    similarity_refpro=TrigramSimilarity('refpro', normalized_search),
-                    similarity_refpro_word=TrigramWordSimilarity(normalized_search, 'refpro')
-                ).annotate(
-                    best_similarity=Greatest(
-                        'similarity_name', 'similarity_name_word',
-                        'similarity_name_french', 'similarity_name_french_word',
-                        'similarity_refpro', 'similarity_refpro_word'
-                    )
-                )
-
-                # Execute primary strict search first
-                tag_result = products.filter(strict_text_query).distinct().order_by('-best_similarity', 'product_name')
-
-                # If strict filtering returns nothing, fall back to high-confidence fuzzy match
-                if not tag_result.exists():
-                    tag_result = products.filter(best_similarity__gt=0.40).distinct().order_by('-best_similarity', 'product_name')
+                tag_result = smart_product_search(search, base_queryset=products)
             else:
                 tag_result = products.distinct().order_by('product_name')
 
@@ -5795,3 +5417,509 @@ def all_product_tag_list(request):
     json_data = JSONRenderer().render(res)
 
     return HttpResponse(json_data, content_type='application/json', status=200)
+
+
+@csrf_exempt
+def web_product_list(request):
+    """
+    Website product listing API with multi-filter support and seeded random pagination.
+    Endpoint: /api/web_product_list/
+    Supports GET and POST.
+    """
+    if request.method not in ["GET", "POST"]:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405
+        )
+
+    python_data = {}
+    if request.method == "POST" and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                python_data.update(parsed)
+        except Exception:
+            pass
+        for k, v in request.POST.items():
+            python_data.setdefault(k, v)
+    for k, v in request.GET.items():
+        python_data.setdefault(k, v)
+
+    try:
+        page_number = max(int(python_data.get('page_number') or python_data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+
+    try:
+        row_size = max(int(python_data.get('row_data') or python_data.get('row_size') or python_data.get('page_size') or 20), 1)
+    except (ValueError, TypeError):
+        row_size = 20
+
+    last_row = row_size * page_number
+    first_row = last_row - row_size
+
+    currencyCode = python_data.get('currencyCode')
+    countryCallingCode = python_data.get('countryCallingCode')
+    country_name_param = python_data.get('countryName')
+    forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR', '')
+    ip_address = (
+        python_data.get('ip_address')
+        or (forwarded_for.split(',')[0].strip() if forwarded_for else None)
+        or request.META.get('HTTP_X_REAL_IP')
+        or request.META.get('REMOTE_ADDR')
+    )
+    user_id = python_data.get('user_id') or python_data.get('customer')
+    if not user_id:
+        try:
+            from diabaApp.auth_helper import get_authenticated_customer
+            auth_cust, _ = get_authenticated_customer(request, allow_body_fallback=False)
+            if auth_cust:
+                user_id = auth_cust.id
+        except Exception:
+            pass
+
+    country_name = resolve_customer_country(
+        currency_code=currencyCode,
+        country_calling_code=countryCallingCode,
+        user_id=user_id,
+        country=country_name_param,
+        ip_address=ip_address,
+        default_country='Egypt',
+    )
+
+    qs = models.ProductDetail.objects.filter(status='Active', is_deleted=False)
+
+    def _parse_int_list(val):
+        if val in [None, '', 'null']:
+            return []
+        if isinstance(val, list):
+            items = val
+        elif isinstance(val, str):
+            items = [x.strip() for x in val.split(',') if x.strip()]
+        else:
+            items = [val]
+        out = []
+        for x in items:
+            try:
+                out.append(int(x))
+            except (ValueError, TypeError):
+                pass
+        return out
+
+    cat_ids = _parse_int_list(python_data.get('category_id') or python_data.get('category'))
+    if cat_ids:
+        qs = qs.filter(category_id__in=cat_ids)
+
+    subcat_ids = _parse_int_list(python_data.get('subcategory_id') or python_data.get('subcategory'))
+    if subcat_ids:
+        qs = qs.filter(subcategory_id__in=subcat_ids)
+
+    tag_ids = _parse_int_list(python_data.get('tag_id') or python_data.get('tag'))
+    if tag_ids:
+        qs = qs.filter(tag__id__in=tag_ids)
+
+    country_ids = _parse_int_list(python_data.get('country_id') or python_data.get('country'))
+    if country_ids:
+        qs = qs.filter(available_country__id__in=country_ids)
+
+    vendor_ids = _parse_int_list(python_data.get('vendor_id') or python_data.get('vendor'))
+    if vendor_ids:
+        qs = qs.filter(vendor_id__in=vendor_ids)
+
+    shipping_via = str(python_data.get('shipping_via') or '').strip()
+    if shipping_via and shipping_via.lower() != 'null':
+        qs = qs.filter(shipping_via__iexact=shipping_via)
+
+    has_discount = python_data.get('has_discount')
+    if str(has_discount).strip().lower() in ['true', '1', 'yes']:
+        qs = qs.exclude(discount__isnull=True).exclude(discount__in=['', '0', '0.0', '0.00', 'null'])
+
+    min_price = python_data.get('min_price')
+    if min_price not in [None, '', 'null']:
+        try:
+            qs = qs.filter(price__gte=float(min_price))
+        except (ValueError, TypeError):
+            pass
+
+    max_price = python_data.get('max_price')
+    if max_price not in [None, '', 'null']:
+        try:
+            qs = qs.filter(price__lte=float(max_price))
+        except (ValueError, TypeError):
+            pass
+
+    search = str(python_data.get('search') or '').strip()
+    if search.lower() == 'null':
+        search = ''
+
+    sort_by = str(python_data.get('sort_by') or '').strip().lower()
+    if not sort_by:
+        sort_by = 'relevance' if search else 'random'
+
+    if search:
+        qs = smart_product_search(search, base_queryset=qs)
+
+    seed = None
+    if sort_by == 'newest':
+        ordered_qs = qs.distinct().order_by('-id')
+        total_records = ordered_qs.count()
+        page_products = ordered_qs[first_row:last_row]
+    elif sort_by == 'price_low_to_high':
+        ordered_qs = qs.distinct().order_by('price', '-id')
+        total_records = ordered_qs.count()
+        page_products = ordered_qs[first_row:last_row]
+    elif sort_by == 'price_high_to_low':
+        ordered_qs = qs.distinct().order_by('-price', '-id')
+        total_records = ordered_qs.count()
+        page_products = ordered_qs[first_row:last_row]
+    elif sort_by == 'relevance' and search:
+        total_records = qs.count()
+        page_products = qs[first_row:last_row]
+    else:
+        # Random order with 30-min per-user/IP cached seed for stable page refreshes
+        force_refresh = str(python_data.get('refresh') or '').strip().lower() in ['true', '1', 'yes']
+        raw_seed = python_data.get('seed')
+        seed = None
+        if not force_refresh and raw_seed not in [None, '', 'null']:
+            try:
+                seed = int(raw_seed)
+            except (ValueError, TypeError):
+                seed = None
+
+        if seed is None:
+            seed_owner = f"user_{user_id}" if user_id not in [None, '', 'null'] else (f"ip_{ip_address}" if ip_address else "guest")
+            seed_cache_key = f"web_product_seed:{seed_owner}"
+            if not force_refresh:
+                seed = cache.get(seed_cache_key)
+            if seed is None:
+                seed = random.randint(100000, 999999)
+                cache.set(seed_cache_key, seed, 1800)
+
+        id_list = list(qs.distinct().values_list('id', flat=True))
+        total_records = len(id_list)
+        random.Random(seed).shuffle(id_list)
+        page_ids = id_list[first_row:last_row]
+
+        if page_ids:
+            prod_map = {p.id: p for p in models.ProductDetail.objects.filter(id__in=page_ids)}
+            page_products = [prod_map[pid] for pid in page_ids if pid in prod_map]
+        else:
+            page_products = []
+
+    total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+    serializer = WebProductDataSerializer(page_products, many=True, context={'country': country_name}).data
+
+    res = {
+        'status': True,
+        'message': 'Product list retrieved successfully',
+        'data': serializer,
+        'total_records': total_records,
+        'current_page': page_number,
+        'total_pages': total_pages,
+    }
+    if seed is not None:
+        res['seed'] = seed
+
+    return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
+
+
+@csrf_exempt
+def web_product_detail(request):
+    """
+    Website product detail endpoint.
+    Endpoint: /api/web_product_detail/
+    Supports GET and POST.
+    Optional Authorization: Bearer <access_token> for authenticated user features
+    (recently viewed tracking + list, wishlist_flag, cart quantities).
+    """
+    if request.method not in ["GET", "POST"]:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405
+        )
+
+    from diabaApp.auth_helper import get_authenticated_customer, get_token_from_request
+    token = get_token_from_request(request)
+    auth_customer = None
+    if token:
+        auth_customer, err = get_authenticated_customer(request, allow_body_fallback=False)
+        if err or not auth_customer:
+            return HttpResponse(
+                JSONRenderer().render({
+                    'status': False,
+                    'message': (err or {}).get('message', 'Authentication failed'),
+                    'code': (err or {}).get('error', 'unauthorized'),
+                }),
+                content_type='application/json',
+                status=401
+            )
+
+    python_data = {}
+    if request.method == "POST" and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                python_data.update(parsed)
+        except Exception:
+            pass
+        for k, v in request.POST.items():
+            python_data.setdefault(k, v)
+    for k, v in request.GET.items():
+        python_data.setdefault(k, v)
+
+    product_id = python_data.get('id') or python_data.get('product_id')
+    if product_id in [None, '', 'null']:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'id is required'}),
+            content_type='application/json',
+            status=400
+        )
+
+    product = models.ProductDetail.objects.filter(id=product_id).select_related('subcategory', 'category', 'country_of_origin').first()
+    if not product:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Product not found'}),
+            content_type='application/json',
+            status=404
+        )
+
+    currencyCode = python_data.get('currencyCode') or python_data.get('currency')
+    countryCallingCode = python_data.get('countryCallingCode')
+    country_param = python_data.get('countryName')
+    ip_address = python_data.get('ip_address') or request.META.get('REMOTE_ADDR')
+
+    country = resolve_customer_country(
+        currency_code=currencyCode,
+        country_calling_code=countryCallingCode,
+        user_id=auth_customer.id if auth_customer else None,
+        country=country_param,
+        ip_address=ip_address,
+        default_country='Egypt',
+    )
+
+    delivery_country = country
+    user_c_obj = None
+    if auth_customer:
+        if auth_customer.country and str(auth_customer.country).strip() not in ['None', '', 'null']:
+            delivery_country = str(auth_customer.country).strip()
+            user_c_obj = models.CountryWithCurrency.objects.filter(
+                Q(country_name__iexact=delivery_country) |
+                Q(country_iso_alphaTwo_key__iexact=delivery_country)
+            ).first()
+        if not user_c_obj and auth_customer.countryCode and str(auth_customer.countryCode).strip() not in ['None', '', 'null']:
+            code = str(auth_customer.countryCode).strip()
+            code_with_plus = code if code.startswith('+') else f"+{code}"
+            user_c_obj = models.CountryWithCurrency.objects.filter(
+                Q(country_calling_code=code) | Q(country_calling_code=code_with_plus)
+            ).first()
+            if user_c_obj:
+                delivery_country = user_c_obj.country_name
+
+    get_delivery_data = None
+    if user_c_obj:
+        get_delivery_data = models.DeliveryDayDetail.objects.filter(country=user_c_obj).first()
+    if not get_delivery_data:
+        get_delivery_data = models.DeliveryDayDetail.objects.filter(
+            Q(country__country_name__iexact=delivery_country) |
+            Q(country__country_name__iexact=country)
+        ).first()
+
+    express_delivery_days = get_delivery_data.express_delivery if (get_delivery_data and get_delivery_data.express_delivery is not None) else 10
+    air_delivery_days = get_delivery_data.air_delivery if (get_delivery_data and get_delivery_data.air_delivery is not None) else 25
+    ship_delivery_days = get_delivery_data.ship_delivery if (get_delivery_data and get_delivery_data.ship_delivery is not None) else 90
+
+    delay_days_air = product.delay_days_air if product.delay_days_air not in [None, '', 'null'] else 0
+    delay_days_ship = product.delay_days_ship if product.delay_days_ship not in [None, '', 'null'] else 0
+    delay_days_express = product.delay_days_express if product.delay_days_express not in [None, '', 'null'] else 0
+
+    now = timezone.now()
+    date_time = now.strftime('%Y-%m-%d, %H:%M:%S')
+
+    month_map = {
+        "january": "janvier", "february": "février", "march": "mars",
+        "april": "avril", "may": "mai", "june": "juin",
+        "july": "juillet", "august": "août", "september": "septembre",
+        "october": "octobre", "november": "novembre", "december": "décembre"
+    }
+
+    express_dt = now + timedelta(days=int(express_delivery_days) + int(delay_days_express))
+    air_dt = now + timedelta(days=int(air_delivery_days) + int(delay_days_air))
+    ship_dt = now + timedelta(days=int(ship_delivery_days) + int(delay_days_ship))
+
+    express_en = f"before {express_dt.strftime('%d').lower()} {express_dt.strftime('%B').lower()}"
+    express_fr = f"avant le {express_dt.strftime('%d').lower()} {month_map.get(express_dt.strftime('%B').lower(), express_dt.strftime('%B').lower())}"
+    air_en = f"before {air_dt.strftime('%d').lower()} {air_dt.strftime('%B').lower()}"
+    air_fr = f"avant le {air_dt.strftime('%d').lower()} {month_map.get(air_dt.strftime('%B').lower(), air_dt.strftime('%B').lower())}"
+    ship_en = f"before {ship_dt.strftime('%d').lower()} {ship_dt.strftime('%B').lower()}"
+    ship_fr = f"avant le {ship_dt.strftime('%d').lower()} {month_map.get(ship_dt.strftime('%B').lower(), ship_dt.strftime('%B').lower())}"
+
+    reviews_qs = models.ProductReview.objects.filter(product=product.id)
+    review_serialiser = ProductReviewSerializer(reviews_qs.order_by('-id')[:5], many=True).data
+    review_stats = reviews_qs.aggregate(total_count=Count('id'), total_sum=Sum('rating'))
+    total_review = review_stats['total_count'] or 0
+    average_review = round(float(review_stats['total_sum'] or 0) / total_review, 1) if total_review > 0 else 0
+
+    slider_data = cache.get_or_set(
+        'payment_cargo_slider_active',
+        lambda: list(models.PaymentCargoSlider.objects.filter(status='Active')),
+        600
+    )
+    slider_serialser = PaymentCargoSliderSerializer(slider_data, many=True).data
+
+    important_note = cache.get_or_set(
+        'important_note_active',
+        lambda: models.ImportantNote.objects.filter(status='Active').first(),
+        600
+    )
+    note_serialser = ImportantNoteSerializer(important_note).data if important_note else None
+
+    data = ProductDetailAppSerializer(product, context={'country': country, 'delivery_country': delivery_country}).data
+
+    get_image = models.ProductImage.objects.filter(product=product.id)
+    image_serializer = ProductImageSerializer(get_image, many=True).data
+
+    # Collect ALL added images (product_image_1..8 + ProductImage gallery) without duplicates
+    all_images = []
+    seen_urls = set()
+    for i in range(1, 9):
+        img_field = getattr(product, f'product_image_{i}', None)
+        if img_field:
+            try:
+                u = img_field.url
+                if u and u not in seen_urls:
+                    seen_urls.add(u)
+                    all_images.append(u)
+            except Exception:
+                pass
+    for img_obj in image_serializer:
+        u = img_obj.get('image')
+        if u and u not in seen_urls:
+            seen_urls.add(u)
+            all_images.append(u)
+
+    get_other_specification = models.ProductOtherSpecification.objects.filter(product=product.id)
+    other_serializer = ProductOtherSpecificationSerializer(get_other_specification, many=True).data
+
+    data.update({
+        'images': all_images,
+        'image': image_serializer,
+        'other_data': other_serializer,
+        'express_delivery_days': express_delivery_days,
+        'air_delivery_days': air_delivery_days,
+        'ship_delivery_days': ship_delivery_days,
+    })
+
+    # Models & variants with localized prices and authenticated cart quantities
+    all_models = list(models.ProductModel.objects.filter(product=product.id).order_by('-id'))
+    all_variants = list(models.ProductModelVariant.objects.filter(model__in=all_models).order_by('-id'))
+    variants_by_model = defaultdict(list)
+    for v in all_variants:
+        variants_by_model[v.model_id].append(v)
+
+    wishlist_flag = False
+    cart_quantities = {}
+    total_quantity = 0
+    if auth_customer:
+        wishlist_flag = models.WishlistDetail.objects.filter(customer=auth_customer.id, product=product.id).exists()
+        cart_quantities = dict(models.CartDetail.objects.filter(customer=auth_customer.id, product=product.id).values_list('variant_id', 'quantity'))
+
+    list_model = []
+    for m in all_models:
+        model_serializer = ProductModelSerializer(m).data
+        m_variants = variants_by_model.get(m.id, [])
+        list_variant = []
+        for v in m_variants:
+            variant_serializer = ProductModelVariantSerializer(v, context={'country': country}).data
+            if auth_customer:
+                cart_qty = cart_quantities.get(v.id, 0)
+                try:
+                    qty_int = int(cart_qty) if cart_qty not in [None, '', 'null'] else 0
+                except (ValueError, TypeError):
+                    qty_int = 0
+                total_quantity += qty_int
+                variant_serializer['cart_quantity'] = qty_int
+            else:
+                variant_serializer['cart_quantity'] = 0
+            list_variant.append(variant_serializer)
+        model_serializer['variants'] = list_variant
+        list_model.append(model_serializer)
+
+    # Related products (subcategory -> category fallback)
+    related_qs = models.ProductDetail.objects.none()
+    if product.subcategory_id:
+        related_qs = models.ProductDetail.objects.filter(
+            subcategory_id=product.subcategory_id, status='Active', is_deleted=False
+        ).exclude(id=product.id).select_related('category', 'subcategory', 'country_of_origin')[:10]
+    if not related_qs.exists() and product.category_id:
+        related_qs = models.ProductDetail.objects.filter(
+            category_id=product.category_id, status='Active', is_deleted=False
+        ).exclude(id=product.id).select_related('category', 'subcategory', 'country_of_origin')[:10]
+    list_related_product = WebProductDataSerializer(related_qs, many=True, context={'country': country}).data
+
+    # Authenticated: record & return recently viewed products
+    recently_viewed_products = []
+    if auth_customer:
+        models.RecentlyViewProduct.objects.update_or_create(
+            customer_id=auth_customer.id,
+            product_id=product.id,
+            defaults={'created_at': date_time}
+        )
+        recent_ids = list(
+            models.RecentlyViewProduct.objects.filter(customer_id=auth_customer.id)
+            .exclude(product_id=product.id)
+            .order_by('-id')
+            .values_list('product_id', flat=True)[:10]
+        )
+        if recent_ids:
+            recent_map = {
+                p.id: p for p in models.ProductDetail.objects.filter(
+                    id__in=recent_ids, status='Active', is_deleted=False
+                ).select_related('category', 'subcategory', 'country_of_origin')
+            }
+            recent_ordered = [recent_map[pid] for pid in recent_ids if pid in recent_map]
+            recently_viewed_products = WebProductDataSerializer(recent_ordered, many=True, context={'country': country}).data
+
+    track_user_activity(
+        action_type='PRODUCT_VIEW',
+        customer_id=auth_customer.id if auth_customer else None,
+        product_id=product.id,
+        product_name=product.product_name,
+        country=country,
+        ip_address=ip_address,
+    )
+
+    res = {
+        'status': True,
+        'is_authenticated': bool(auth_customer),
+        'data': data,
+        'models': list_model,
+        'list_related_product': list_related_product,
+        'recently_viewed_products': recently_viewed_products,
+        'wishlist_flag': wishlist_flag,
+        'total_quantity': total_quantity,
+        'express_en': express_en,
+        'express_fr': express_fr,
+        'air_en': air_en,
+        'air_fr': air_fr,
+        'ship_en': ship_en,
+        'ship_fr': ship_fr,
+        'express_delivery': express_delivery_days,
+        'air_delivery': air_delivery_days,
+        'ship_delivery': ship_delivery_days,
+        'express_delivery_days': express_delivery_days,
+        'air_delivery_days': air_delivery_days,
+        'ship_delivery_days': ship_delivery_days,
+        'delivery_days': {
+            'express': express_delivery_days,
+            'air': air_delivery_days,
+            'ship': ship_delivery_days
+        },
+        'total_review': total_review,
+        'average_review': average_review,
+        'review_data': review_serialiser,
+        'payment_cargo_slider': slider_serialser,
+        'important_note': note_serialser,
+    }
+    return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)

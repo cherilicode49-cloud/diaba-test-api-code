@@ -1041,6 +1041,29 @@ class ProductDataSerializer(serializers.ModelSerializer):
 
 
 
+class WebProductDataSerializer(ProductDataSerializer):
+    """Website product card serializer including up to 4 product images."""
+    images = serializers.SerializerMethodField()
+
+    class Meta(ProductDataSerializer.Meta):
+        fields = ProductDataSerializer.Meta.fields + [
+            'product_image_2', 'product_image_3', 'product_image_4', 'images'
+        ]
+
+    def get_images(self, obj):
+        urls = []
+        for field_name in ['product_image_1', 'product_image_2', 'product_image_3', 'product_image_4']:
+            img = getattr(obj, field_name, None)
+            if img:
+                try:
+                    url = img.url
+                    if url:
+                        urls.append(url)
+                except Exception:
+                    pass
+        return urls
+
+
 class ProductNameSerializer(serializers.ModelSerializer):   
     
     class Meta:

@@ -932,3 +932,232 @@ def influencer_register(request):
             json_data = JSONRenderer().render(res)
             return HttpResponse(json_data, content_type= 'application/json', status=406)
 
+
+# ==============================================================================
+# WEBSITE AUTHENTICATION FLOW (Register / Login with OTP / Verify / Profile)
+# ==============================================================================
+def _check_web_otp_rate_limit(scope, identifier, limit=5, window_seconds=60):
+    """Cache-based rate limiter to prevent OTP spam & brute force."""
+    from django.core.cache import cache
+    key = f"web_auth_rl:{scope}:{identifier}"
+    count = cache.get(key, 0)
+    if count >= limit:
+        return False
+    cache.set(key, count + 1, window_seconds)
+    return True
+
+
+def _send_verifyway_otp(country_code, mobile_number, otp_code):
+    """Sends a 4-digit OTP via VerifyWay WhatsApp with a short timeout."""
+    recipient = f"{str(country_code).strip()}{str(mobile_number).strip()}"
+    url = "https://api.verifyway.com/api/v1/"
+    headers = {
+        "Authorization": "Bearer 1515$iwLeuAjYrEcHnD8Rs2GymuXAefPF8M5fx7wV",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    payload = {
+        "recipient": recipient,
+        "type": "otp",
+        "channel": "whatsapp",
+        "fallback": "no",
+        "code": otp_code,
+        "lang": "en",
+    }
+    try:
+        requests.post(url, json=payload, headers=headers, timeout=5)
+    except Exception as e:
+        print("VerifyWay OTP send error:", e)
+
+
+@csrf_exempt
+def web_register(request):
+    """
+    POST /api/web_register/
+    Registers a new web customer and sends a 4-digit OTP (never returns OTP in JSON).
+    """
+    if request.method != "POST":
+        return JsonResponse({'status': False, 'message': 'POST method required'}, status=405)
+
+    python_data = JSONParser().parse(io.BytesIO(request.body))
+    mobileNumber = str(python_data.get('mobileNumber') or '').strip()
+    countryCode = str(python_data.get('countryCode') or '').strip()
+    name = str(python_data.get('name') or '').strip()
+    email = python_data.get('email')
+    ip_address = python_data.get('ip_address') or request.META.get('REMOTE_ADDR')
+
+    if not countryCode or not mobileNumber:
+        return JsonResponse({'status': False, 'message': 'countryCode and mobileNumber are required.'}, status=400)
+
+    if not _check_web_otp_rate_limit('register', f"{countryCode}{mobileNumber}:{ip_address}"):
+        return JsonResponse({'status': False, 'message': 'Too many OTP requests. Please wait a minute.'}, status=429)
+
+    if models.CustomerDetail.objects.filter(countryCode=countryCode, mobileNumber=mobileNumber).exists():
+        return JsonResponse({
+            'status': False,
+            'message': 'This mobile number is already linked to an existing account. Please use another one.'
+        }, status=406)
+
+    country = resolve_customer_country(
+        country_calling_code=countryCode,
+        country=python_data.get('country'),
+        ip_address=ip_address,
+        default_country=None,
+    )
+
+    from django.utils import timezone
+    date_time = timezone.now().strftime('%Y-%m-%d, %H:%M:%S')
+    import secrets
+    otp = ''.join(secrets.choice('123456789') for _ in range(4))
+
+    models.CustomerDetail.objects.create(
+        mobileNumber=mobileNumber,
+        countryCode=countryCode,
+        OTP=otp,
+        name=name or None,
+        email=email or None,
+        country=country,
+        deviceType='Web',
+        created_at=date_time,
+    )
+
+    _send_verifyway_otp(countryCode, mobileNumber, otp)
+
+    return JsonResponse({
+        'status': True,
+        'message': "You're successfully registered. Verification code sent.",
+    }, status=200)
+
+
+@csrf_exempt
+def web_login(request):
+    """
+    POST /api/web_login/
+    Sends a fresh 4-digit OTP to an existing web customer (never returns OTP in JSON).
+    """
+    if request.method != "POST":
+        return JsonResponse({'status': False, 'message': 'POST method required'}, status=405)
+
+    python_data = JSONParser().parse(io.BytesIO(request.body))
+    mobileNumber = str(python_data.get('mobileNumber') or '').strip()
+    countryCode = str(python_data.get('countryCode') or '').strip()
+    ip_address = python_data.get('ip_address') or request.META.get('REMOTE_ADDR')
+
+    if not countryCode or not mobileNumber:
+        return JsonResponse({'status': False, 'message': 'countryCode and mobileNumber are required.'}, status=400)
+
+    if not _check_web_otp_rate_limit('login', f"{countryCode}{mobileNumber}:{ip_address}"):
+        return JsonResponse({'status': False, 'message': 'Too many OTP requests. Please wait a minute.'}, status=429)
+
+    customer = models.CustomerDetail.objects.filter(countryCode=countryCode, mobileNumber=mobileNumber).first()
+    if not customer:
+        return JsonResponse({'status': False, 'message': 'This mobile number is not registered with us.'}, status=406)
+
+    if customer.status != 'Active':
+        return JsonResponse({'status': False, 'message': 'Account is inactive.'}, status=406)
+
+    from django.utils import timezone
+    date_time = timezone.now().strftime('%Y-%m-%d, %H:%M:%S')
+    import secrets
+    otp = ''.join(secrets.choice('123456789') for _ in range(4))
+
+    if not customer.country:
+        resolved_country = resolve_customer_country(
+            country_calling_code=countryCode,
+            ip_address=ip_address,
+            default_country=None,
+        )
+        if resolved_country:
+            customer.country = resolved_country
+
+    customer.OTP = otp
+    customer.lastLoginDate = date_time
+    customer.save(update_fields=['OTP', 'lastLoginDate', 'country'])
+
+    _send_verifyway_otp(countryCode, mobileNumber, otp)
+
+    return JsonResponse({
+        'status': True,
+        'message': 'Verification code sent successfully.',
+    }, status=200)
+
+
+@csrf_exempt
+def web_verify_otp(request):
+    """
+    POST /api/web_verify_otp/
+    Verifies OTP, invalidates it (one-time use), and issues JWT access_token & refresh_token.
+    """
+    if request.method != "POST":
+        return JsonResponse({'status': False, 'message': 'POST method required'}, status=405)
+
+    python_data = JSONParser().parse(io.BytesIO(request.body))
+    mobileNumber = str(python_data.get('mobileNumber') or '').strip()
+    countryCode = str(python_data.get('countryCode') or '').strip()
+    otp = str(python_data.get('otp') or '').strip()
+    ip_address = request.META.get('REMOTE_ADDR')
+
+    if not countryCode or not mobileNumber or not otp:
+        return JsonResponse({'status': False, 'message': 'countryCode, mobileNumber, and otp are required.'}, status=400)
+
+    if not _check_web_otp_rate_limit('verify', f"{countryCode}{mobileNumber}:{ip_address}", limit=10, window_seconds=60):
+        return JsonResponse({'status': False, 'message': 'Too many verification attempts. Please wait a minute.'}, status=429)
+
+    customer = models.CustomerDetail.objects.filter(countryCode=countryCode, mobileNumber=mobileNumber).first()
+    if not customer:
+        return JsonResponse({'status': False, 'message': 'Invalid details.'}, status=406)
+
+    if not customer.OTP or str(customer.OTP) != otp:
+        return JsonResponse({'status': False, 'message': 'Invalid OTP. Please try again.'}, status=406)
+
+    from django.utils import timezone
+    date_time = timezone.now().strftime('%Y-%m-%d, %H:%M:%S')
+
+    # Invalidate OTP immediately so it cannot be replayed
+    customer.OTP = None
+    customer.lastLoginDate = date_time
+    customer.save(update_fields=['OTP', 'lastLoginDate'])
+
+    login_rec = models.CustomerLogin.objects.filter(customer_id=customer.id).first()
+    if login_rec:
+        login_rec.login_time = date_time
+        login_rec.save(update_fields=['login_time'])
+    else:
+        models.CustomerLogin.objects.create(customer_id=customer.id, login_time=date_time)
+
+    models.CustomerLoginHistory.objects.create(email=mobileNumber, login_time=date_time)
+
+    from diabaApp.auth_helper import generate_tokens_for_customer
+    tokens = generate_tokens_for_customer(customer)
+    serializer = CustomerDetailSerializer(customer).data
+
+    return HttpResponse(JSONRenderer().render({
+        'status': True,
+        'message': 'Verification completed successfully.',
+        'data': serializer,
+        'token': tokens['access_token'],
+        'access_token': tokens['access_token'],
+        'refresh_token': tokens['refresh_token'],
+        'expires_in': tokens['expires_in'],
+    }), content_type='application/json', status=200)
+
+
+@csrf_exempt
+def web_profile(request):
+    """
+    GET / POST /api/web_profile/
+    Strictly requires Authorization: Bearer <access_token> and returns the logged-in customer profile.
+    """
+    from diabaApp.auth_helper import strict_customer_token_required
+
+    @strict_customer_token_required
+    def _inner(req):
+        serializer = CustomerDetailSerializer(req.customer).data
+        return HttpResponse(JSONRenderer().render({
+            'status': True,
+            'message': 'Profile retrieved successfully.',
+            'data': serializer,
+        }), content_type='application/json', status=200)
+
+    return _inner(request)
+

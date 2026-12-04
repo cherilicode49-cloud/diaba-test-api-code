@@ -1,0 +1,281 @@
+import re
+import logging
+from django.db.models import Q, Case, When, IntegerField, Value
+from django.db.models.functions import Greatest
+from django.contrib.postgres.search import TrigramWordSimilarity
+from diabaApp import models
+
+logger = logging.getLogger(__name__)
+
+# Direct EN <-> FR & spelling equivalents (kept separate from broader related synonyms)
+_DIRECT_TRANSLATION_GROUPS = [
+    {"cosmetic", "cosmetics", "cosmetique", "cosmetiques", "cosmétique", "cosmétiques"},
+    {"shoe", "shoes", "chaussure", "chaussures"},
+    {"bag", "bags", "sac", "sacs"},
+    {"watch", "watches", "montre", "montres"},
+    {"phone", "phones", "telephone", "téléphone"},
+    {"cloth", "clothes", "clothing", "vetement", "vetements", "vêtement", "vêtements"},
+    {"dress", "dresses", "robe", "robes"},
+    {"shirt", "shirts", "chemise", "chemises"},
+    {"pant", "pants", "trouser", "trousers", "pantalon", "pantalons"},
+    {"electronic", "electronics", "electronique", "électronique"},
+    {"hair", "cheveu", "cheveux"},
+    {"wig", "wigs", "perruque", "perruques"},
+    {"extension", "extensions", "meche", "mèche", "meches", "mèches"},
+    {"perfume", "perfumes", "parfum", "parfums"},
+    {"cream", "creams", "creme", "crème", "crèmes"},
+    {"soap", "soaps", "savon", "savons"},
+    {"oil", "oils", "huile", "huiles"},
+    {"serum", "sérum"},
+    {"lipstick", "lipsticks", "rouge à lèvres"},
+    {"baby", "babies", "bebe", "bébé"},
+    {"kid", "kids", "child", "children", "enfant", "enfants"},
+    {"kitchen", "cuisine"},
+    {"utensil", "utensils", "ustensile", "ustensiles"},
+    {"home", "house", "maison"},
+    {"furniture", "meuble", "meubles"},
+    {"decor", "décoration", "decoration"},
+    {"jewelry", "jewellery", "bijou", "bijoux"},
+    {"necklace", "collier"},
+    {"bracelet", "bracelets"},
+    {"ring", "bague"},
+    {"toy", "toys", "jouet", "jouets"},
+    {"game", "games", "jeu", "jeux"},
+    {"glass", "glasses", "sunglasses", "lunette", "lunettes"},
+    {"light", "lights", "lumiere", "lumière"},
+    {"lamp", "lamps", "lampe", "lampes"},
+    {"car", "voiture"},
+    {"bottle", "bottles", "bouteille", "bouteilles"},
+    {"headphone", "headphones", "earphone", "earphones", "ecouteur", "écouteur", "écouteurs", "casque"},
+    {"charger", "chargeur"},
+    {"cable", "câble"},
+]
+
+_DIRECT_MAP = {}
+for _group in _DIRECT_TRANSLATION_GROUPS:
+    for _term in _group:
+        _DIRECT_MAP.setdefault(_term, set()).update(_group)
+
+# Broad bidirectional English <-> French & e-commerce synonym groups (used as fallback if direct terms yield nothing)
+_SYNONYM_GROUPS = [
+    {"cosmetic", "cosmetics", "cosmetique", "cosmetiques", "cosmétique", "cosmétiques", "beauty", "beaute", "beauté", "makeup", "maquillage", "skincare", "soins", "soin"},
+    {"shoe", "shoes", "sneaker", "sneakers", "footwear", "chaussure", "chaussures", "basket", "baskets"},
+    {"bag", "bags", "handbag", "handbags", "backpack", "purse", "sac", "sacs", "sacoche"},
+    {"watch", "watches", "smartwatch", "montre", "montres"},
+    {"phone", "phones", "smartphone", "mobile", "telephone", "téléphone", "portable"},
+    {"cloth", "clothes", "clothing", "apparel", "fashion", "outfit", "vetement", "vetements", "vêtement", "vêtements", "mode", "habit", "habits"},
+    {"dress", "dresses", "robe", "robes"},
+    {"shirt", "shirts", "tshirt", "t-shirt", "chemise", "chemises"},
+    {"pant", "pants", "trouser", "trousers", "jeans", "pantalon", "pantalons"},
+    {"electronic", "electronics", "gadget", "gadgets", "electronique", "électronique", "appareil", "appareils"},
+    {"hair", "wig", "wigs", "extension", "extensions", "cheveu", "cheveux", "perruque", "perruques", "meche", "mèche", "meches", "mèches"},
+    {"perfume", "perfumes", "fragrance", "scent", "cologne", "parfum", "parfums"},
+    {"cream", "creams", "lotion", "moisturizer", "creme", "crème", "crèmes"},
+    {"soap", "soaps", "cleanser", "savon", "savons"},
+    {"oil", "oils", "serum", "huile", "huiles", "sérum"},
+    {"lipstick", "lipsticks", "gloss", "rouge", "levre", "lèvre", "lèvres"},
+    {"baby", "babies", "kid", "kids", "child", "children", "bebe", "bébé", "enfant", "enfants"},
+    {"kitchen", "cookware", "utensil", "utensils", "cuisine", "ustensile", "ustensiles"},
+    {"home", "house", "decor", "furniture", "maison", "meuble", "meubles", "décoration"},
+    {"jewelry", "jewellery", "necklace", "bracelet", "ring", "earring", "earrings", "bijou", "bijoux", "collier", "bague"},
+    {"toy", "toys", "game", "games", "jouet", "jouets", "jeu", "jeux"},
+    {"glass", "glasses", "sunglasses", "eyewear", "lunette", "lunettes"},
+    {"light", "lights", "lamp", "lamps", "led", "lampe", "lampes", "lumiere", "lumière"},
+    {"car", "auto", "automotive", "vehicle", "voiture", "automobile"},
+    {"sport", "sports", "fitness", "gym"},
+    {"bottle", "bottles", "flask", "bouteille", "bouteilles", "gourde"},
+    {"headphone", "headphones", "earphone", "earphones", "earbud", "earbuds", "ecouteur", "écouteur", "écouteurs", "casque"},
+    {"charger", "cable", "adapter", "chargeur", "câble"},
+]
+
+_SYNONYM_MAP = {}
+for _group in _SYNONYM_GROUPS:
+    for _term in _group:
+        _SYNONYM_MAP.setdefault(_term, set()).update(_group)
+
+
+def _stem_word(word):
+    """Simple English/French singularization helper."""
+    variants = {word}
+    if len(word) > 4 and word.endswith("ies"):
+        variants.add(word[:-3] + "y")
+    elif len(word) > 4 and word.endswith("es"):
+        variants.add(word[:-2])
+        variants.add(word[:-1])
+    elif len(word) > 3 and word.endswith("s"):
+        variants.add(word[:-1])
+    return variants
+
+
+def expand_search_terms(search_text):
+    """
+    Returns (cleaned_query, direct_term_groups, broad_term_groups).
+    - direct_term_groups: exact word, repeat-collapsed, stems, and direct EN<->FR translations.
+    - broad_term_groups: direct terms + broader category/product synonyms.
+    """
+    raw = str(search_text or "").strip()
+    if not raw or raw.lower() == "null":
+        return "", [], []
+
+    normalized = re.sub(r"[^\w\sÀ-ÿ-]", " ", raw.lower())
+    words = [w.strip("-_") for w in normalized.split() if w.strip("-_")]
+
+    # Filter tiny French/English stop words when other meaningful words exist
+    stop_words = {"de", "du", "la", "le", "les", "et", "en", "of", "the", "and", "for", "a", "an"}
+    meaningful = [w for w in words if w not in stop_words and (len(w) >= 2 or w.isdigit())]
+    if not meaningful:
+        meaningful = words
+
+    direct_groups = []
+    broad_groups = []
+    for w in meaningful:
+        collapsed = re.sub(r"(.)\1+", r"\1", w)
+        variants = set()
+        for base in (w, collapsed):
+            variants.update(_stem_word(base))
+
+        direct_expanded = set(variants)
+        for v in variants:
+            if v in _DIRECT_MAP:
+                direct_expanded.update(_DIRECT_MAP[v])
+
+        broad_expanded = set(direct_expanded)
+        for v in variants:
+            if v in _SYNONYM_MAP:
+                broad_expanded.update(_SYNONYM_MAP[v])
+
+        direct_groups.append(direct_expanded)
+        broad_groups.append(broad_expanded)
+
+    return raw, direct_groups, broad_groups
+
+
+def _build_word_field_q(terms, include_description=False):
+    """Matches any term in `terms` across structured product fields (and optionally description)."""
+    q = Q()
+    for t in terms:
+        field_q = (
+            Q(product_name__unaccent__icontains=t)
+            | Q(product_name_french__unaccent__icontains=t)
+            | Q(product_code__unaccent__icontains=t)
+            | Q(refpro__unaccent__icontains=t)
+            | Q(category__category__unaccent__icontains=t)
+            | Q(category__category_french__unaccent__icontains=t)
+            | Q(subcategory__subcategory__unaccent__icontains=t)
+            | Q(subcategory__subcategory_french__unaccent__icontains=t)
+            | Q(tag__tag__unaccent__icontains=t)
+        )
+        if include_description:
+            field_q |= (
+                Q(description__unaccent__icontains=t)
+                | Q(description_french__unaccent__icontains=t)
+            )
+        q |= field_q
+    return q
+
+
+def _rank_and_order(queryset, raw, term_groups, default_rank=30):
+    """Annotates relevance rank (exact title > category/subcategory/tag > description) and orders."""
+    name_exact_q = (
+        Q(product_name__unaccent__icontains=raw)
+        | Q(product_name_french__unaccent__icontains=raw)
+        | Q(product_code__unaccent__icontains=raw)
+        | Q(refpro__unaccent__icontains=raw)
+    )
+    first_terms = term_groups[0]
+    cat_tag_q = Q()
+    for t in first_terms:
+        cat_tag_q |= (
+            Q(category__category__unaccent__icontains=t)
+            | Q(category__category_french__unaccent__icontains=t)
+            | Q(subcategory__subcategory__unaccent__icontains=t)
+            | Q(subcategory__subcategory_french__unaccent__icontains=t)
+            | Q(tag__tag__unaccent__icontains=t)
+        )
+
+    return (
+        queryset.annotate(
+            search_rank=Case(
+                When(name_exact_q, then=Value(100)),
+                When(cat_tag_q, then=Value(60)),
+                default=Value(default_rank),
+                output_field=IntegerField(),
+            )
+        )
+        .distinct()
+        .order_by("-search_rank", "product_name")
+    )
+
+
+def smart_product_search(search_text, base_queryset=None, limit=None):
+    """
+    Tiered multi-field, bilingual, typo-tolerant product search:
+    1. Direct terms (word, stems, direct EN<->FR translations) on structured fields (title, code, refpro, category, subcategory, tag).
+    2. Broad synonyms on structured fields (only if Tier 1 yields 0 results).
+    3. Broad synonyms including description/description_french (only if Tiers 1-2 yield 0 results).
+    4. Multi-word OR fallback across structured fields (if multi-word AND yields 0 results).
+    5. TrigramWordSimilarity typo-tolerant fallback.
+    """
+    qs = base_queryset if base_queryset is not None else models.ProductDetail.objects.filter(status="Active")
+    raw, direct_groups, broad_groups = expand_search_terms(search_text)
+
+    if not raw or not direct_groups:
+        result = qs.distinct().order_by("product_name")
+        return result[:limit] if limit else result
+
+    # 1. Direct terms on structured fields (no description noise, no loose synonym noise)
+    direct_and_q = Q()
+    for terms in direct_groups:
+        direct_and_q &= _build_word_field_q(terms, include_description=False)
+    tier1_qs = _rank_and_order(qs.filter(direct_and_q), raw, direct_groups, default_rank=80)
+    if tier1_qs.exists():
+        return tier1_qs[:limit] if limit else tier1_qs
+
+    # 2. Broad synonyms on structured fields
+    broad_and_q = Q()
+    for terms in broad_groups:
+        broad_and_q &= _build_word_field_q(terms, include_description=False)
+    tier2_qs = _rank_and_order(qs.filter(broad_and_q), raw, broad_groups, default_rank=50)
+    if tier2_qs.exists():
+        return tier2_qs[:limit] if limit else tier2_qs
+
+    # 3. Broad synonyms including description / description_french
+    desc_and_q = Q()
+    for terms in broad_groups:
+        desc_and_q &= _build_word_field_q(terms, include_description=True)
+    tier3_qs = _rank_and_order(qs.filter(desc_and_q), raw, broad_groups, default_rank=30)
+    if tier3_qs.exists():
+        return tier3_qs[:limit] if limit else tier3_qs
+
+    # 4. If multi-word AND was too strict, try OR across words on structured fields
+    if len(broad_groups) > 1:
+        or_query = Q()
+        for terms in broad_groups:
+            or_query |= _build_word_field_q(terms, include_description=False)
+        or_qs = _rank_and_order(qs.filter(or_query), raw, broad_groups, default_rank=20)
+        if or_qs.exists():
+            return or_qs[:limit] if limit else or_qs
+
+    # 3. Typo-tolerant fallback using TrigramWordSimilarity across names, categories, subcategories, tags
+    fuzzy_query_str = re.sub(r"(.)\1+", r"\1", raw.lower())
+    fuzzy_qs = qs.annotate(
+        sim_name=TrigramWordSimilarity(fuzzy_query_str, "product_name"),
+        sim_name_fr=TrigramWordSimilarity(fuzzy_query_str, "product_name_french"),
+        sim_cat=TrigramWordSimilarity(fuzzy_query_str, "category__category"),
+        sim_cat_fr=TrigramWordSimilarity(fuzzy_query_str, "category__category_french"),
+        sim_subcat=TrigramWordSimilarity(fuzzy_query_str, "subcategory__subcategory"),
+        sim_tag=TrigramWordSimilarity(fuzzy_query_str, "tag__tag"),
+        sim_code=TrigramWordSimilarity(fuzzy_query_str, "product_code"),
+        sim_ref=TrigramWordSimilarity(fuzzy_query_str, "refpro"),
+    ).annotate(
+        best_sim=Greatest(
+            "sim_name", "sim_name_fr", "sim_cat", "sim_cat_fr", "sim_subcat", "sim_tag", "sim_code", "sim_ref"
+        )
+    )
+
+    strict_fuzzy = fuzzy_qs.filter(best_sim__gt=0.25).distinct().order_by("-best_sim", "product_name")
+    if strict_fuzzy.exists():
+        return strict_fuzzy[:limit] if limit else strict_fuzzy
+
+    relaxed_fuzzy = fuzzy_qs.filter(best_sim__gt=0.18).distinct().order_by("-best_sim", "product_name")
+    return relaxed_fuzzy[:limit] if limit else relaxed_fuzzy

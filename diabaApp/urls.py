@@ -48,6 +48,11 @@ urlpatterns = [
     path('api/schema.json', openapi_schema_json, name='openapi-schema-json'),
     path('api/schema/refresh/', openapi_schema_refresh, name='openapi-schema-refresh'),
     path('api/token_refresh/', token_refresh_api, name='token_refresh'),
+    path('api/web_register/', web_register, name='web_register'),
+    path('api/web_login/', web_login, name='web_login'),
+    path('api/web_verify_otp/', web_verify_otp, name='web_verify_otp'),
+    path('api/web_token_refresh/', token_refresh_api, name='web_token_refresh'),
+    path('api/web_profile/', web_profile, name='web_profile'),
 
 
     path('api/app_dyanmic_setting_update/',app_dyanmic_setting_update, name='app_dyanmic_setting_update'), #done
@@ -88,6 +93,10 @@ urlpatterns = [
     ## Category 
     path('api/category_create/',category_create, name='category_create'),  #done
     path('api/all_category_list/',all_category_list, name='all_category_list'),  #done
+    path('api/web_category_list/', web_category_list, name='web_category_list'),
+    path('api/web_subcategory_list/', web_subcategory_list, name='web_subcategory_list'),
+    path('api/web_product_list/', web_product_list, name='web_product_list'),
+    path('api/web_product_detail/', web_product_detail, name='web_product_detail'),
     path('api/category_with_subcategory_data/',category_with_subcategory_data, name='category_with_subcategory_data'),  #done
     path('api/category_update/',category_update, name='category_update'), #done
     path('api/category_delete/',category_delete, name='category_delete'), #done

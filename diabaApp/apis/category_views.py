@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from django.template.loader import get_template
 from django.core.mail import send_mail
 from django.conf import settings
-from django.db.models import Sum, Count, F
+from django.db.models import Sum, Count, F, Q
 import json
 from django.http import JsonResponse
 from django.db.models import Max, Min
@@ -547,3 +547,101 @@ def product_packaging_list(request):
             'data':serialiser
         }
         return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status = 200)
+
+
+def _parse_web_request_data(request):
+    """Extract parameters from GET query params, JSON body, or form-data."""
+    data = {}
+    if request.method == "POST" and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                data.update(parsed)
+        except Exception:
+            pass
+        for k, v in request.POST.items():
+            data.setdefault(k, v)
+    for k, v in request.GET.items():
+        data.setdefault(k, v)
+    return data
+
+
+@csrf_exempt
+def web_category_list(request):
+    """
+    Website endpoint: list all Active categories.
+    Endpoint: /api/web_category_list/
+    Supports GET and POST, with optional `search` parameter.
+    """
+    if request.method not in ["GET", "POST"]:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405
+        )
+
+    data = _parse_web_request_data(request)
+    search = str(data.get('search') or '').strip()
+
+    qs = models.CategoryDetail.objects.filter(status='Active').order_by('id')
+    if search and search.lower() != 'null':
+        qs = qs.filter(Q(category__icontains=search) | Q(category_french__icontains=search))
+
+    serializer = CategoryDetailSerializer(qs, many=True).data
+    res = {
+        'status': True,
+        'message': 'Category list retrieved successfully',
+        'data': serializer
+    }
+    return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
+
+
+@csrf_exempt
+def web_subcategory_list(request):
+    """
+    Website endpoint: list Active subcategories for a given category.
+    Endpoint: /api/web_subcategory_list/
+    Supports GET and POST; requires `category_id` (or `category`).
+    """
+    if request.method not in ["GET", "POST"]:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405
+        )
+
+    data = _parse_web_request_data(request)
+    category_id = data.get('category_id') or data.get('category')
+    if category_id in [None, '', 'null']:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'category_id is required'}),
+            content_type='application/json',
+            status=400
+        )
+
+    try:
+        category_id = int(category_id)
+    except (ValueError, TypeError):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'category_id must be a valid integer'}),
+            content_type='application/json',
+            status=400
+        )
+
+    search = str(data.get('search') or '').strip()
+    qs = models.SubCategoryDetail.objects.filter(
+        category_id=category_id,
+        status='Active'
+    ).select_related('category').order_by('id')
+
+    if search and search.lower() != 'null':
+        qs = qs.filter(Q(subcategory__icontains=search) | Q(subcategory_french__icontains=search))
+
+    serializer = SubCategoryDetailSerializer(qs, many=True).data
+    res = {
+        'status': True,
+        'message': 'Subcategory list retrieved successfully',
+        'category_id': category_id,
+        'data': serializer
+    }
+    return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
