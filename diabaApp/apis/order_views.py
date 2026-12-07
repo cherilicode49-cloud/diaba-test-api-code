@@ -37,6 +37,34 @@ from diabaApp.utils import track_user_activity
 from diabaApp.services.pricing_service import get_unit_price_for_quantity
 
 
+def _resolve_checkout_port(python_data, customer_id):
+    """Resolve (port_id, port_name) for an order from request payload or customer's country default."""
+    raw_port_id = python_data.get('port_id') or python_data.get('port')
+    raw_port_name = python_data.get('port_name')
+
+    if raw_port_id not in [None, '', 'null', 'None']:
+        try:
+            p_obj = models.CountryPort.objects.filter(id=int(raw_port_id), is_deleted=False).first()
+            if p_obj:
+                return p_obj.id, p_obj.port_name
+        except (ValueError, TypeError):
+            pass
+
+    if raw_port_name not in [None, '', 'null', 'None'] and str(raw_port_name).strip():
+        return None, str(raw_port_name).strip()
+
+    # Fallback: resolve from customer's country
+    from diabaApp.apis.shipping_views import _resolve_country_for_port
+    c_obj, country_name = _resolve_country_for_port({'customer_id': customer_id}, None)
+    if c_obj:
+        default_port = models.CountryPort.objects.filter(
+            country=c_obj, status='Active', is_deleted=False
+        ).order_by('-is_default', 'port_name', 'id').first()
+        if default_port:
+            return default_port.id, default_port.port_name
+    return None, f"{country_name} Port"
+
+
 def _resolve_order_line_tier_price(variant_data, quantity, fallback_price, currency_name):
     """If variant/product has a matching active ProductPriceTier for quantity, return converted tier unit price."""
     try:
@@ -384,6 +412,7 @@ def order_create(request):
         first_promo_str = (promocodes_input[0] if isinstance(promocodes_input, list) else str(promocodes_input or '')).split(',')[0].strip()
         first_promo_obj = models.PromocodeDetail.objects.filter(promocode__iexact=first_promo_str).first() if first_promo_str else None
         promocode_id = first_promo_obj.id if first_promo_obj else None
+        port_id, port_name = _resolve_checkout_port(python_data, customer)
 
         order = models.OrderDetail.objects.create(
             customer_id = customer,
@@ -391,6 +420,8 @@ def order_create(request):
             order_id = order_number,
             promocode_id = promocode_id,
             cargo_id = cargo,
+            port_id = port_id,
+            port_name = port_name,
             payment_type = payment_type,
             payment_id = payment_id,
             order_status = 'pending',
@@ -797,6 +828,7 @@ def order_create_wave_orange(request):
         first_promo_str = (promocodes_input[0] if isinstance(promocodes_input, list) else str(promocodes_input or '')).split(',')[0].strip()
         first_promo_obj = models.PromocodeDetail.objects.filter(promocode__iexact=first_promo_str).first() if first_promo_str else None
         promocode_id = first_promo_obj.id if first_promo_obj else None
+        port_id, port_name = _resolve_checkout_port(python_data, customer)
 
         order = models.OrderDetail.objects.create(
             customer_id = customer,
@@ -804,6 +836,8 @@ def order_create_wave_orange(request):
             order_id = order_number,
             promocode_id = promocode_id,
             cargo_id = cargo,
+            port_id = port_id,
+            port_name = port_name,
             payment_type = payment_type,
             payment_id = payment_id,
             order_status = 'pending',

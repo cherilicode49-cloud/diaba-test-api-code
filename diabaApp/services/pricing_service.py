@@ -1,3 +1,5 @@
+import json
+import re
 from django.db import transaction
 from django.db.models import Q
 from diabaApp import models
@@ -125,15 +127,27 @@ def validate_and_save_price_tiers(product, tiers_data, variant=None, replace=Tru
 
         normalized.append((min_q, max_q, price_val))
 
-    # Sort by min_quantity and check for overlaps
-    normalized.sort(key=lambda x: (x[0], x[1] if x[1] is not None else float('inf')))
-    for i in range(len(normalized) - 1):
-        cur_min, cur_max, _ = normalized[i]
-        nxt_min, _, _ = normalized[i + 1]
+    # Combine with existing DB tiers when appending (replace=False) to prevent DB overlaps
+    all_ranges = [(m, mx) for m, mx, _ in normalized]
+    if not replace:
+        existing_ranges = list(
+            models.ProductPriceTier.objects.filter(
+                product=product,
+                variant=variant,
+                status='Active',
+                is_deleted=False,
+            ).values_list('min_quantity', 'max_quantity')
+        )
+        all_ranges.extend(existing_ranges)
+
+    all_ranges.sort(key=lambda x: (x[0], x[1] if x[1] is not None else float('inf')))
+    for i in range(len(all_ranges) - 1):
+        cur_min, cur_max = all_ranges[i]
+        nxt_min, nxt_max = all_ranges[i + 1]
         if cur_max is None or nxt_min <= cur_max:
             return None, (
                 f"Overlapping quantity tiers: ({cur_min}-{cur_max or '+'}) "
-                f"overlaps with tier starting at {nxt_min}"
+                f"overlaps with ({nxt_min}-{nxt_max or '+'})"
             )
 
     with transaction.atomic():
@@ -158,3 +172,45 @@ def validate_and_save_price_tiers(product, tiers_data, variant=None, replace=Tru
             saved.append(tier)
 
     return saved, None
+
+
+def extract_price_tiers_from_formdata(data, prefix='price_tiers'):
+    """
+    Parse FormData keys like:
+      - price_tiers[0][min_quantity], price_tiers[0][max_quantity], price_tiers[0][price]
+      - models[0][variants][0][price_tiers][0][min_quantity], ...
+      - or a JSON string/list under `data[prefix]`
+    Returns (has_tiers_key: bool, tiers_list: list[dict]).
+    """
+    if not isinstance(data, dict):
+        return False, []
+
+    pattern = re.compile(rf"^{re.escape(prefix)}\[(\d+)\]\[(\w+)\]$")
+    indexed = {}
+    has_key = False
+
+    for key, val in data.items():
+        m = pattern.match(str(key))
+        if m:
+            has_key = True
+            idx = int(m.group(1))
+            field = m.group(2)
+            indexed.setdefault(idx, {})[field] = val
+
+    if has_key:
+        tiers = [indexed[i] for i in sorted(indexed.keys())]
+        return True, tiers
+
+    raw = data.get(prefix)
+    if prefix in data and raw not in [None, '', 'null', 'undefined']:
+        if isinstance(raw, list):
+            return True, raw
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    return True, parsed
+            except Exception:
+                pass
+
+    return False, []

@@ -755,6 +755,364 @@ def delivery_day_detail_list_admin(request):
     return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=405)
 
 
+# ==============================================================================
+# COUNTRY PORT MANAGEMENT (ADMIN) & CUSTOMER PORT LOOKUP
+# ==============================================================================
+
+def _parse_port_request(request):
+    data = {}
+    if request.method == 'POST' and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                data.update(parsed)
+        except Exception:
+            pass
+    for k, v in request.GET.items():
+        data.setdefault(k, v)
+    return data
+
+
+def _serialize_country_port(port_obj):
+    return {
+        'id': port_obj.id,
+        'country_id': port_obj.country_id,
+        'country_name': port_obj.country.country_name if port_obj.country else None,
+        'country_calling_code': port_obj.country.country_calling_code if port_obj.country else None,
+        'port_name': port_obj.port_name,
+        'port_name_french': port_obj.port_name_french,
+        'port_code': port_obj.port_code,
+        'city': port_obj.city,
+        'is_default': bool(port_obj.is_default),
+        'status': port_obj.status,
+    }
+
+
+def _match_country_by_calling_code(code_raw):
+    if code_raw in [None, '', 'null', 'None']:
+        return None
+    code = str(code_raw).strip()
+    if not code:
+        return None
+    code_no_plus = code.lstrip('+')
+    code_with_plus = f"+{code_no_plus}"
+    return models.CountryWithCurrency.objects.filter(
+        Q(country_calling_code=code) |
+        Q(country_calling_code=code_no_plus) |
+        Q(country_calling_code=code_with_plus)
+    ).first()
+
+
+def _resolve_country_for_port(data, request):
+    """Resolve CountryWithCurrency and country_name from customer, phone/calling code, or country params."""
+    from diabaApp.utils import resolve_customer_country
+    from diabaApp.auth_helper import get_authenticated_customer, get_token_from_request
+
+    c_obj = None
+    country_name = None
+
+    # 1. Explicit country_id
+    cid = data.get('country_id') or data.get('country')
+    if cid not in [None, '', 'null', 'None']:
+        try:
+            c_obj = models.CountryWithCurrency.objects.filter(id=int(cid)).first()
+        except (ValueError, TypeError):
+            c_obj = models.CountryWithCurrency.objects.filter(country_name__iexact=str(cid).strip()).first()
+
+    # 2. Customer ID or Bearer token
+    if not c_obj:
+        cust_id = data.get('customer_id') or data.get('customer') or data.get('user_id')
+        customer_obj = None
+        if cust_id not in [None, '', 'null', 'None']:
+            customer_obj = models.CustomerDetail.objects.filter(id=cust_id).first()
+        elif get_token_from_request(request):
+            customer_obj, _ = get_authenticated_customer(request, allow_body_fallback=False)
+
+        if customer_obj:
+            if customer_obj.countryCode:
+                c_obj = _match_country_by_calling_code(customer_obj.countryCode)
+            if not c_obj and customer_obj.country and str(customer_obj.country).strip() not in ['None', '', 'null']:
+                cname = str(customer_obj.country).strip()
+                country_name = cname
+                c_obj = models.CountryWithCurrency.objects.filter(
+                    Q(country_name__iexact=cname) | Q(country_iso_alphaTwo_key__iexact=cname)
+                ).first()
+
+    # 3. Explicit countryCode / calling code / mobileNumber
+    if not c_obj:
+        calling_code = data.get('countryCode') or data.get('country_calling_code')
+        c_obj = _match_country_by_calling_code(calling_code)
+
+    if not c_obj:
+        mobile = data.get('mobileNumber') or data.get('mobile_number') or data.get('phone')
+        if mobile and str(mobile).strip().startswith('+'):
+            digits = str(mobile).strip()
+            # Try matching longest calling code prefix (1-4 digits)
+            for length in (5, 4, 3, 2):
+                prefix = digits[:length]
+                c_obj = _match_country_by_calling_code(prefix)
+                if c_obj:
+                    break
+
+    # 4. Explicit countryName / currencyCode / IP fallback
+    if not c_obj:
+        explicit_name = data.get('countryName') or data.get('country_name')
+        if explicit_name not in [None, '', 'null', 'None']:
+            country_name = str(explicit_name).strip()
+            c_obj = models.CountryWithCurrency.objects.filter(
+                Q(country_name__iexact=country_name) | Q(country_iso_alphaTwo_key__iexact=country_name)
+            ).first()
+
+    if not c_obj and not country_name:
+        resolved = resolve_customer_country(
+            currency_code=data.get('currencyCode') or data.get('currency'),
+            country_calling_code=data.get('countryCode') or data.get('country_calling_code'),
+            country=data.get('countryName'),
+            ip_address=data.get('ip_address') or (request.META.get('REMOTE_ADDR') if request else None),
+            default_country='Egypt',
+        )
+        country_name = resolved
+        if resolved:
+            c_obj = models.CountryWithCurrency.objects.filter(country_name__iexact=resolved).first()
+
+    if c_obj and c_obj.country_name:
+        country_name = c_obj.country_name
+
+    return c_obj, (country_name or 'Default')
+
+
+@csrf_exempt
+@admin_token_required
+def country_port_add_admin(request):
+    """Add one or multiple ports under a CountryWithCurrency."""
+    if request.method != 'POST':
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    country_id = data.get('country_id') or data.get('country')
+    if country_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'country_id is required'}), content_type='application/json', status=400)
+
+    c_obj = models.CountryWithCurrency.objects.filter(id=country_id).first()
+    if not c_obj:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Country not found'}), content_type='application/json', status=404)
+
+    ports_input = data.get('ports')
+    if not isinstance(ports_input, list):
+        ports_input = [{
+            'port_name': data.get('port_name'),
+            'port_name_french': data.get('port_name_french'),
+            'port_code': data.get('port_code'),
+            'city': data.get('city'),
+            'is_default': data.get('is_default', False),
+            'status': data.get('status', 'Active'),
+        }]
+
+    created_ports = []
+    for item in ports_input:
+        if not isinstance(item, dict):
+            continue
+        pname = str(item.get('port_name') or '').strip()
+        if not pname:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': 'port_name is required for every port'}), content_type='application/json', status=400)
+        is_def = bool(item.get('is_default', False))
+        if is_def:
+            models.CountryPort.objects.filter(country=c_obj, is_deleted=False).update(is_default=False)
+        p_obj = models.CountryPort.objects.create(
+            country=c_obj,
+            port_name=pname,
+            port_name_french=item.get('port_name_french'),
+            port_code=item.get('port_code'),
+            city=item.get('city'),
+            is_default=is_def,
+            status=item.get('status') or 'Active',
+            is_deleted=False,
+        )
+        created_ports.append(_serialize_country_port(p_obj))
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Port(s) added successfully',
+            'data': created_ports,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@admin_token_required
+def country_port_list_admin(request):
+    """List ports for admin (optionally filtered by country_id, status, search_key)."""
+    if request.method not in ['GET', 'POST']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    qs = models.CountryPort.objects.filter(is_deleted=False).select_related('country')
+
+    country_id = data.get('country_id') or data.get('country')
+    if country_id not in [None, '', 'null', 'all']:
+        qs = qs.filter(country_id=country_id)
+
+    status_val = data.get('status')
+    if status_val not in [None, '', 'null', 'all']:
+        qs = qs.filter(status__iexact=str(status_val).strip())
+
+    search_key = data.get('search_key') or data.get('search')
+    if search_key not in [None, '', 'null']:
+        s = str(search_key).strip()
+        qs = qs.filter(
+            Q(port_name__icontains=s) |
+            Q(port_name_french__icontains=s) |
+            Q(port_code__icontains=s) |
+            Q(city__icontains=s) |
+            Q(country__country_name__icontains=s)
+        )
+
+    total_records = qs.count()
+    page_number = max(int(data.get('page_number') or 1), 1)
+    row_size = int(data.get('row_data') or 0)
+    if row_size > 0:
+        first_row = (page_number - 1) * row_size
+        page_qs = qs[first_row:first_row + row_size]
+        total_pages = int(np.ceil(total_records / row_size)) if total_records else 0
+    else:
+        page_qs = qs
+        total_pages = 1 if total_records else 0
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'data': [_serialize_country_port(p) for p in page_qs],
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@admin_token_required
+def country_port_update_admin(request):
+    """Update an existing CountryPort."""
+    if request.method != 'POST':
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    port_id = data.get('id') or data.get('port_id')
+    if port_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'id is required'}), content_type='application/json', status=400)
+
+    p_obj = models.CountryPort.objects.filter(id=port_id, is_deleted=False).first()
+    if not p_obj:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Port not found'}), content_type='application/json', status=404)
+
+    if data.get('country_id') not in [None, '', 'null']:
+        c_obj = models.CountryWithCurrency.objects.filter(id=data.get('country_id')).first()
+        if not c_obj:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Country not found'}), content_type='application/json', status=404)
+        p_obj.country = c_obj
+
+    for field in ('port_name', 'port_name_french', 'port_code', 'city', 'status'):
+        if field in data and data[field] not in [None, 'null']:
+            setattr(p_obj, field, data[field])
+
+    if 'is_default' in data and data['is_default'] is not None:
+        is_def = bool(data['is_default'])
+        if is_def:
+            models.CountryPort.objects.filter(country=p_obj.country, is_deleted=False).exclude(id=p_obj.id).update(is_default=False)
+        p_obj.is_default = is_def
+
+    p_obj.save()
+    return HttpResponse(
+        JSONRenderer().render({'status': True, 'message': 'Port updated successfully', 'data': _serialize_country_port(p_obj)}),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@admin_token_required
+def country_port_delete_admin(request):
+    """Soft-delete a CountryPort."""
+    if request.method != 'POST':
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    port_id = data.get('id') or data.get('port_id')
+    if port_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'id is required'}), content_type='application/json', status=400)
+
+    updated = models.CountryPort.objects.filter(id=port_id, is_deleted=False).update(is_deleted=True, status='Inactive')
+    if not updated:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Port not found'}), content_type='application/json', status=404)
+
+    return HttpResponse(
+        JSONRenderer().render({'status': True, 'message': 'Port deleted successfully'}),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def customer_port_list(request):
+    """
+    Return active ports for the customer's country (resolved via customer_id, Bearer token,
+    countryCode/calling code, mobileNumber, or countryName).
+    If no ports are registered for that country, returns a default fallback: "<CountryName> Port".
+    """
+    if request.method not in ['GET', 'POST']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    c_obj, country_name = _resolve_country_for_port(data, request)
+
+    ports_qs = models.CountryPort.objects.none()
+    if c_obj:
+        ports_qs = models.CountryPort.objects.filter(
+            country=c_obj,
+            status='Active',
+            is_deleted=False,
+        ).select_related('country').order_by('-is_default', 'port_name', 'id')
+
+    if ports_qs.exists():
+        serialized = [_serialize_country_port(p) for p in ports_qs]
+        default_port = serialized[0]['port_name']
+        is_fallback = False
+    else:
+        default_port = f"{country_name} Port"
+        serialized = [{
+            'id': None,
+            'country_id': c_obj.id if c_obj else None,
+            'country_name': country_name,
+            'country_calling_code': c_obj.country_calling_code if c_obj else None,
+            'port_name': default_port,
+            'port_name_french': f"Port {country_name}",
+            'port_code': None,
+            'city': None,
+            'is_default': True,
+            'is_default_fallback': True,
+            'status': 'Active',
+        }]
+        is_fallback = True
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'country_id': c_obj.id if c_obj else None,
+            'country_name': country_name,
+            'is_default_fallback': is_fallback,
+            'default_port_name': default_port,
+            'data': serialized,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
 @csrf_exempt
 @admin_token_required
 def delivery_day_detail_add_admin(request):
@@ -811,6 +1169,364 @@ def delivery_day_detail_add_admin(request):
 
     res = {'message': 'Invalid request method.'}
     return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=405)
+
+
+# ==============================================================================
+# COUNTRY PORT MANAGEMENT (ADMIN) & CUSTOMER PORT LOOKUP
+# ==============================================================================
+
+def _parse_port_request(request):
+    data = {}
+    if request.method == 'POST' and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                data.update(parsed)
+        except Exception:
+            pass
+    for k, v in request.GET.items():
+        data.setdefault(k, v)
+    return data
+
+
+def _serialize_country_port(port_obj):
+    return {
+        'id': port_obj.id,
+        'country_id': port_obj.country_id,
+        'country_name': port_obj.country.country_name if port_obj.country else None,
+        'country_calling_code': port_obj.country.country_calling_code if port_obj.country else None,
+        'port_name': port_obj.port_name,
+        'port_name_french': port_obj.port_name_french,
+        'port_code': port_obj.port_code,
+        'city': port_obj.city,
+        'is_default': bool(port_obj.is_default),
+        'status': port_obj.status,
+    }
+
+
+def _match_country_by_calling_code(code_raw):
+    if code_raw in [None, '', 'null', 'None']:
+        return None
+    code = str(code_raw).strip()
+    if not code:
+        return None
+    code_no_plus = code.lstrip('+')
+    code_with_plus = f"+{code_no_plus}"
+    return models.CountryWithCurrency.objects.filter(
+        Q(country_calling_code=code) |
+        Q(country_calling_code=code_no_plus) |
+        Q(country_calling_code=code_with_plus)
+    ).first()
+
+
+def _resolve_country_for_port(data, request):
+    """Resolve CountryWithCurrency and country_name from customer, phone/calling code, or country params."""
+    from diabaApp.utils import resolve_customer_country
+    from diabaApp.auth_helper import get_authenticated_customer, get_token_from_request
+
+    c_obj = None
+    country_name = None
+
+    # 1. Explicit country_id
+    cid = data.get('country_id') or data.get('country')
+    if cid not in [None, '', 'null', 'None']:
+        try:
+            c_obj = models.CountryWithCurrency.objects.filter(id=int(cid)).first()
+        except (ValueError, TypeError):
+            c_obj = models.CountryWithCurrency.objects.filter(country_name__iexact=str(cid).strip()).first()
+
+    # 2. Customer ID or Bearer token
+    if not c_obj:
+        cust_id = data.get('customer_id') or data.get('customer') or data.get('user_id')
+        customer_obj = None
+        if cust_id not in [None, '', 'null', 'None']:
+            customer_obj = models.CustomerDetail.objects.filter(id=cust_id).first()
+        elif get_token_from_request(request):
+            customer_obj, _ = get_authenticated_customer(request, allow_body_fallback=False)
+
+        if customer_obj:
+            if customer_obj.countryCode:
+                c_obj = _match_country_by_calling_code(customer_obj.countryCode)
+            if not c_obj and customer_obj.country and str(customer_obj.country).strip() not in ['None', '', 'null']:
+                cname = str(customer_obj.country).strip()
+                country_name = cname
+                c_obj = models.CountryWithCurrency.objects.filter(
+                    Q(country_name__iexact=cname) | Q(country_iso_alphaTwo_key__iexact=cname)
+                ).first()
+
+    # 3. Explicit countryCode / calling code / mobileNumber
+    if not c_obj:
+        calling_code = data.get('countryCode') or data.get('country_calling_code')
+        c_obj = _match_country_by_calling_code(calling_code)
+
+    if not c_obj:
+        mobile = data.get('mobileNumber') or data.get('mobile_number') or data.get('phone')
+        if mobile and str(mobile).strip().startswith('+'):
+            digits = str(mobile).strip()
+            # Try matching longest calling code prefix (1-4 digits)
+            for length in (5, 4, 3, 2):
+                prefix = digits[:length]
+                c_obj = _match_country_by_calling_code(prefix)
+                if c_obj:
+                    break
+
+    # 4. Explicit countryName / currencyCode / IP fallback
+    if not c_obj:
+        explicit_name = data.get('countryName') or data.get('country_name')
+        if explicit_name not in [None, '', 'null', 'None']:
+            country_name = str(explicit_name).strip()
+            c_obj = models.CountryWithCurrency.objects.filter(
+                Q(country_name__iexact=country_name) | Q(country_iso_alphaTwo_key__iexact=country_name)
+            ).first()
+
+    if not c_obj and not country_name:
+        resolved = resolve_customer_country(
+            currency_code=data.get('currencyCode') or data.get('currency'),
+            country_calling_code=data.get('countryCode') or data.get('country_calling_code'),
+            country=data.get('countryName'),
+            ip_address=data.get('ip_address') or (request.META.get('REMOTE_ADDR') if request else None),
+            default_country='Egypt',
+        )
+        country_name = resolved
+        if resolved:
+            c_obj = models.CountryWithCurrency.objects.filter(country_name__iexact=resolved).first()
+
+    if c_obj and c_obj.country_name:
+        country_name = c_obj.country_name
+
+    return c_obj, (country_name or 'Default')
+
+
+@csrf_exempt
+@admin_token_required
+def country_port_add_admin(request):
+    """Add one or multiple ports under a CountryWithCurrency."""
+    if request.method != 'POST':
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    country_id = data.get('country_id') or data.get('country')
+    if country_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'country_id is required'}), content_type='application/json', status=400)
+
+    c_obj = models.CountryWithCurrency.objects.filter(id=country_id).first()
+    if not c_obj:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Country not found'}), content_type='application/json', status=404)
+
+    ports_input = data.get('ports')
+    if not isinstance(ports_input, list):
+        ports_input = [{
+            'port_name': data.get('port_name'),
+            'port_name_french': data.get('port_name_french'),
+            'port_code': data.get('port_code'),
+            'city': data.get('city'),
+            'is_default': data.get('is_default', False),
+            'status': data.get('status', 'Active'),
+        }]
+
+    created_ports = []
+    for item in ports_input:
+        if not isinstance(item, dict):
+            continue
+        pname = str(item.get('port_name') or '').strip()
+        if not pname:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': 'port_name is required for every port'}), content_type='application/json', status=400)
+        is_def = bool(item.get('is_default', False))
+        if is_def:
+            models.CountryPort.objects.filter(country=c_obj, is_deleted=False).update(is_default=False)
+        p_obj = models.CountryPort.objects.create(
+            country=c_obj,
+            port_name=pname,
+            port_name_french=item.get('port_name_french'),
+            port_code=item.get('port_code'),
+            city=item.get('city'),
+            is_default=is_def,
+            status=item.get('status') or 'Active',
+            is_deleted=False,
+        )
+        created_ports.append(_serialize_country_port(p_obj))
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Port(s) added successfully',
+            'data': created_ports,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@admin_token_required
+def country_port_list_admin(request):
+    """List ports for admin (optionally filtered by country_id, status, search_key)."""
+    if request.method not in ['GET', 'POST']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    qs = models.CountryPort.objects.filter(is_deleted=False).select_related('country')
+
+    country_id = data.get('country_id') or data.get('country')
+    if country_id not in [None, '', 'null', 'all']:
+        qs = qs.filter(country_id=country_id)
+
+    status_val = data.get('status')
+    if status_val not in [None, '', 'null', 'all']:
+        qs = qs.filter(status__iexact=str(status_val).strip())
+
+    search_key = data.get('search_key') or data.get('search')
+    if search_key not in [None, '', 'null']:
+        s = str(search_key).strip()
+        qs = qs.filter(
+            Q(port_name__icontains=s) |
+            Q(port_name_french__icontains=s) |
+            Q(port_code__icontains=s) |
+            Q(city__icontains=s) |
+            Q(country__country_name__icontains=s)
+        )
+
+    total_records = qs.count()
+    page_number = max(int(data.get('page_number') or 1), 1)
+    row_size = int(data.get('row_data') or 0)
+    if row_size > 0:
+        first_row = (page_number - 1) * row_size
+        page_qs = qs[first_row:first_row + row_size]
+        total_pages = int(np.ceil(total_records / row_size)) if total_records else 0
+    else:
+        page_qs = qs
+        total_pages = 1 if total_records else 0
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'data': [_serialize_country_port(p) for p in page_qs],
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@admin_token_required
+def country_port_update_admin(request):
+    """Update an existing CountryPort."""
+    if request.method != 'POST':
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    port_id = data.get('id') or data.get('port_id')
+    if port_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'id is required'}), content_type='application/json', status=400)
+
+    p_obj = models.CountryPort.objects.filter(id=port_id, is_deleted=False).first()
+    if not p_obj:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Port not found'}), content_type='application/json', status=404)
+
+    if data.get('country_id') not in [None, '', 'null']:
+        c_obj = models.CountryWithCurrency.objects.filter(id=data.get('country_id')).first()
+        if not c_obj:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Country not found'}), content_type='application/json', status=404)
+        p_obj.country = c_obj
+
+    for field in ('port_name', 'port_name_french', 'port_code', 'city', 'status'):
+        if field in data and data[field] not in [None, 'null']:
+            setattr(p_obj, field, data[field])
+
+    if 'is_default' in data and data['is_default'] is not None:
+        is_def = bool(data['is_default'])
+        if is_def:
+            models.CountryPort.objects.filter(country=p_obj.country, is_deleted=False).exclude(id=p_obj.id).update(is_default=False)
+        p_obj.is_default = is_def
+
+    p_obj.save()
+    return HttpResponse(
+        JSONRenderer().render({'status': True, 'message': 'Port updated successfully', 'data': _serialize_country_port(p_obj)}),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@admin_token_required
+def country_port_delete_admin(request):
+    """Soft-delete a CountryPort."""
+    if request.method != 'POST':
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    port_id = data.get('id') or data.get('port_id')
+    if port_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'id is required'}), content_type='application/json', status=400)
+
+    updated = models.CountryPort.objects.filter(id=port_id, is_deleted=False).update(is_deleted=True, status='Inactive')
+    if not updated:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Port not found'}), content_type='application/json', status=404)
+
+    return HttpResponse(
+        JSONRenderer().render({'status': True, 'message': 'Port deleted successfully'}),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def customer_port_list(request):
+    """
+    Return active ports for the customer's country (resolved via customer_id, Bearer token,
+    countryCode/calling code, mobileNumber, or countryName).
+    If no ports are registered for that country, returns a default fallback: "<CountryName> Port".
+    """
+    if request.method not in ['GET', 'POST']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    c_obj, country_name = _resolve_country_for_port(data, request)
+
+    ports_qs = models.CountryPort.objects.none()
+    if c_obj:
+        ports_qs = models.CountryPort.objects.filter(
+            country=c_obj,
+            status='Active',
+            is_deleted=False,
+        ).select_related('country').order_by('-is_default', 'port_name', 'id')
+
+    if ports_qs.exists():
+        serialized = [_serialize_country_port(p) for p in ports_qs]
+        default_port = serialized[0]['port_name']
+        is_fallback = False
+    else:
+        default_port = f"{country_name} Port"
+        serialized = [{
+            'id': None,
+            'country_id': c_obj.id if c_obj else None,
+            'country_name': country_name,
+            'country_calling_code': c_obj.country_calling_code if c_obj else None,
+            'port_name': default_port,
+            'port_name_french': f"Port {country_name}",
+            'port_code': None,
+            'city': None,
+            'is_default': True,
+            'is_default_fallback': True,
+            'status': 'Active',
+        }]
+        is_fallback = True
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'country_id': c_obj.id if c_obj else None,
+            'country_name': country_name,
+            'is_default_fallback': is_fallback,
+            'default_port_name': default_port,
+            'data': serialized,
+        }),
+        content_type='application/json',
+        status=200,
+    )
 
 
 @csrf_exempt
@@ -876,6 +1592,364 @@ def delivery_day_detail_update_admin(request):
     return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=405)
 
 
+# ==============================================================================
+# COUNTRY PORT MANAGEMENT (ADMIN) & CUSTOMER PORT LOOKUP
+# ==============================================================================
+
+def _parse_port_request(request):
+    data = {}
+    if request.method == 'POST' and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                data.update(parsed)
+        except Exception:
+            pass
+    for k, v in request.GET.items():
+        data.setdefault(k, v)
+    return data
+
+
+def _serialize_country_port(port_obj):
+    return {
+        'id': port_obj.id,
+        'country_id': port_obj.country_id,
+        'country_name': port_obj.country.country_name if port_obj.country else None,
+        'country_calling_code': port_obj.country.country_calling_code if port_obj.country else None,
+        'port_name': port_obj.port_name,
+        'port_name_french': port_obj.port_name_french,
+        'port_code': port_obj.port_code,
+        'city': port_obj.city,
+        'is_default': bool(port_obj.is_default),
+        'status': port_obj.status,
+    }
+
+
+def _match_country_by_calling_code(code_raw):
+    if code_raw in [None, '', 'null', 'None']:
+        return None
+    code = str(code_raw).strip()
+    if not code:
+        return None
+    code_no_plus = code.lstrip('+')
+    code_with_plus = f"+{code_no_plus}"
+    return models.CountryWithCurrency.objects.filter(
+        Q(country_calling_code=code) |
+        Q(country_calling_code=code_no_plus) |
+        Q(country_calling_code=code_with_plus)
+    ).first()
+
+
+def _resolve_country_for_port(data, request):
+    """Resolve CountryWithCurrency and country_name from customer, phone/calling code, or country params."""
+    from diabaApp.utils import resolve_customer_country
+    from diabaApp.auth_helper import get_authenticated_customer, get_token_from_request
+
+    c_obj = None
+    country_name = None
+
+    # 1. Explicit country_id
+    cid = data.get('country_id') or data.get('country')
+    if cid not in [None, '', 'null', 'None']:
+        try:
+            c_obj = models.CountryWithCurrency.objects.filter(id=int(cid)).first()
+        except (ValueError, TypeError):
+            c_obj = models.CountryWithCurrency.objects.filter(country_name__iexact=str(cid).strip()).first()
+
+    # 2. Customer ID or Bearer token
+    if not c_obj:
+        cust_id = data.get('customer_id') or data.get('customer') or data.get('user_id')
+        customer_obj = None
+        if cust_id not in [None, '', 'null', 'None']:
+            customer_obj = models.CustomerDetail.objects.filter(id=cust_id).first()
+        elif get_token_from_request(request):
+            customer_obj, _ = get_authenticated_customer(request, allow_body_fallback=False)
+
+        if customer_obj:
+            if customer_obj.countryCode:
+                c_obj = _match_country_by_calling_code(customer_obj.countryCode)
+            if not c_obj and customer_obj.country and str(customer_obj.country).strip() not in ['None', '', 'null']:
+                cname = str(customer_obj.country).strip()
+                country_name = cname
+                c_obj = models.CountryWithCurrency.objects.filter(
+                    Q(country_name__iexact=cname) | Q(country_iso_alphaTwo_key__iexact=cname)
+                ).first()
+
+    # 3. Explicit countryCode / calling code / mobileNumber
+    if not c_obj:
+        calling_code = data.get('countryCode') or data.get('country_calling_code')
+        c_obj = _match_country_by_calling_code(calling_code)
+
+    if not c_obj:
+        mobile = data.get('mobileNumber') or data.get('mobile_number') or data.get('phone')
+        if mobile and str(mobile).strip().startswith('+'):
+            digits = str(mobile).strip()
+            # Try matching longest calling code prefix (1-4 digits)
+            for length in (5, 4, 3, 2):
+                prefix = digits[:length]
+                c_obj = _match_country_by_calling_code(prefix)
+                if c_obj:
+                    break
+
+    # 4. Explicit countryName / currencyCode / IP fallback
+    if not c_obj:
+        explicit_name = data.get('countryName') or data.get('country_name')
+        if explicit_name not in [None, '', 'null', 'None']:
+            country_name = str(explicit_name).strip()
+            c_obj = models.CountryWithCurrency.objects.filter(
+                Q(country_name__iexact=country_name) | Q(country_iso_alphaTwo_key__iexact=country_name)
+            ).first()
+
+    if not c_obj and not country_name:
+        resolved = resolve_customer_country(
+            currency_code=data.get('currencyCode') or data.get('currency'),
+            country_calling_code=data.get('countryCode') or data.get('country_calling_code'),
+            country=data.get('countryName'),
+            ip_address=data.get('ip_address') or (request.META.get('REMOTE_ADDR') if request else None),
+            default_country='Egypt',
+        )
+        country_name = resolved
+        if resolved:
+            c_obj = models.CountryWithCurrency.objects.filter(country_name__iexact=resolved).first()
+
+    if c_obj and c_obj.country_name:
+        country_name = c_obj.country_name
+
+    return c_obj, (country_name or 'Default')
+
+
+@csrf_exempt
+@admin_token_required
+def country_port_add_admin(request):
+    """Add one or multiple ports under a CountryWithCurrency."""
+    if request.method != 'POST':
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    country_id = data.get('country_id') or data.get('country')
+    if country_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'country_id is required'}), content_type='application/json', status=400)
+
+    c_obj = models.CountryWithCurrency.objects.filter(id=country_id).first()
+    if not c_obj:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Country not found'}), content_type='application/json', status=404)
+
+    ports_input = data.get('ports')
+    if not isinstance(ports_input, list):
+        ports_input = [{
+            'port_name': data.get('port_name'),
+            'port_name_french': data.get('port_name_french'),
+            'port_code': data.get('port_code'),
+            'city': data.get('city'),
+            'is_default': data.get('is_default', False),
+            'status': data.get('status', 'Active'),
+        }]
+
+    created_ports = []
+    for item in ports_input:
+        if not isinstance(item, dict):
+            continue
+        pname = str(item.get('port_name') or '').strip()
+        if not pname:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': 'port_name is required for every port'}), content_type='application/json', status=400)
+        is_def = bool(item.get('is_default', False))
+        if is_def:
+            models.CountryPort.objects.filter(country=c_obj, is_deleted=False).update(is_default=False)
+        p_obj = models.CountryPort.objects.create(
+            country=c_obj,
+            port_name=pname,
+            port_name_french=item.get('port_name_french'),
+            port_code=item.get('port_code'),
+            city=item.get('city'),
+            is_default=is_def,
+            status=item.get('status') or 'Active',
+            is_deleted=False,
+        )
+        created_ports.append(_serialize_country_port(p_obj))
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Port(s) added successfully',
+            'data': created_ports,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@admin_token_required
+def country_port_list_admin(request):
+    """List ports for admin (optionally filtered by country_id, status, search_key)."""
+    if request.method not in ['GET', 'POST']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    qs = models.CountryPort.objects.filter(is_deleted=False).select_related('country')
+
+    country_id = data.get('country_id') or data.get('country')
+    if country_id not in [None, '', 'null', 'all']:
+        qs = qs.filter(country_id=country_id)
+
+    status_val = data.get('status')
+    if status_val not in [None, '', 'null', 'all']:
+        qs = qs.filter(status__iexact=str(status_val).strip())
+
+    search_key = data.get('search_key') or data.get('search')
+    if search_key not in [None, '', 'null']:
+        s = str(search_key).strip()
+        qs = qs.filter(
+            Q(port_name__icontains=s) |
+            Q(port_name_french__icontains=s) |
+            Q(port_code__icontains=s) |
+            Q(city__icontains=s) |
+            Q(country__country_name__icontains=s)
+        )
+
+    total_records = qs.count()
+    page_number = max(int(data.get('page_number') or 1), 1)
+    row_size = int(data.get('row_data') or 0)
+    if row_size > 0:
+        first_row = (page_number - 1) * row_size
+        page_qs = qs[first_row:first_row + row_size]
+        total_pages = int(np.ceil(total_records / row_size)) if total_records else 0
+    else:
+        page_qs = qs
+        total_pages = 1 if total_records else 0
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'data': [_serialize_country_port(p) for p in page_qs],
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@admin_token_required
+def country_port_update_admin(request):
+    """Update an existing CountryPort."""
+    if request.method != 'POST':
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    port_id = data.get('id') or data.get('port_id')
+    if port_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'id is required'}), content_type='application/json', status=400)
+
+    p_obj = models.CountryPort.objects.filter(id=port_id, is_deleted=False).first()
+    if not p_obj:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Port not found'}), content_type='application/json', status=404)
+
+    if data.get('country_id') not in [None, '', 'null']:
+        c_obj = models.CountryWithCurrency.objects.filter(id=data.get('country_id')).first()
+        if not c_obj:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Country not found'}), content_type='application/json', status=404)
+        p_obj.country = c_obj
+
+    for field in ('port_name', 'port_name_french', 'port_code', 'city', 'status'):
+        if field in data and data[field] not in [None, 'null']:
+            setattr(p_obj, field, data[field])
+
+    if 'is_default' in data and data['is_default'] is not None:
+        is_def = bool(data['is_default'])
+        if is_def:
+            models.CountryPort.objects.filter(country=p_obj.country, is_deleted=False).exclude(id=p_obj.id).update(is_default=False)
+        p_obj.is_default = is_def
+
+    p_obj.save()
+    return HttpResponse(
+        JSONRenderer().render({'status': True, 'message': 'Port updated successfully', 'data': _serialize_country_port(p_obj)}),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@admin_token_required
+def country_port_delete_admin(request):
+    """Soft-delete a CountryPort."""
+    if request.method != 'POST':
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    port_id = data.get('id') or data.get('port_id')
+    if port_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'id is required'}), content_type='application/json', status=400)
+
+    updated = models.CountryPort.objects.filter(id=port_id, is_deleted=False).update(is_deleted=True, status='Inactive')
+    if not updated:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Port not found'}), content_type='application/json', status=404)
+
+    return HttpResponse(
+        JSONRenderer().render({'status': True, 'message': 'Port deleted successfully'}),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def customer_port_list(request):
+    """
+    Return active ports for the customer's country (resolved via customer_id, Bearer token,
+    countryCode/calling code, mobileNumber, or countryName).
+    If no ports are registered for that country, returns a default fallback: "<CountryName> Port".
+    """
+    if request.method not in ['GET', 'POST']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    c_obj, country_name = _resolve_country_for_port(data, request)
+
+    ports_qs = models.CountryPort.objects.none()
+    if c_obj:
+        ports_qs = models.CountryPort.objects.filter(
+            country=c_obj,
+            status='Active',
+            is_deleted=False,
+        ).select_related('country').order_by('-is_default', 'port_name', 'id')
+
+    if ports_qs.exists():
+        serialized = [_serialize_country_port(p) for p in ports_qs]
+        default_port = serialized[0]['port_name']
+        is_fallback = False
+    else:
+        default_port = f"{country_name} Port"
+        serialized = [{
+            'id': None,
+            'country_id': c_obj.id if c_obj else None,
+            'country_name': country_name,
+            'country_calling_code': c_obj.country_calling_code if c_obj else None,
+            'port_name': default_port,
+            'port_name_french': f"Port {country_name}",
+            'port_code': None,
+            'city': None,
+            'is_default': True,
+            'is_default_fallback': True,
+            'status': 'Active',
+        }]
+        is_fallback = True
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'country_id': c_obj.id if c_obj else None,
+            'country_name': country_name,
+            'is_default_fallback': is_fallback,
+            'default_port_name': default_port,
+            'data': serialized,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
 @csrf_exempt
 @admin_token_required
 def delivery_day_detail_delete_admin(request):
@@ -902,6 +1976,364 @@ def delivery_day_detail_delete_admin(request):
 
     res = {'message': 'Invalid request method.'}
     return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=405)
+
+
+# ==============================================================================
+# COUNTRY PORT MANAGEMENT (ADMIN) & CUSTOMER PORT LOOKUP
+# ==============================================================================
+
+def _parse_port_request(request):
+    data = {}
+    if request.method == 'POST' and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                data.update(parsed)
+        except Exception:
+            pass
+    for k, v in request.GET.items():
+        data.setdefault(k, v)
+    return data
+
+
+def _serialize_country_port(port_obj):
+    return {
+        'id': port_obj.id,
+        'country_id': port_obj.country_id,
+        'country_name': port_obj.country.country_name if port_obj.country else None,
+        'country_calling_code': port_obj.country.country_calling_code if port_obj.country else None,
+        'port_name': port_obj.port_name,
+        'port_name_french': port_obj.port_name_french,
+        'port_code': port_obj.port_code,
+        'city': port_obj.city,
+        'is_default': bool(port_obj.is_default),
+        'status': port_obj.status,
+    }
+
+
+def _match_country_by_calling_code(code_raw):
+    if code_raw in [None, '', 'null', 'None']:
+        return None
+    code = str(code_raw).strip()
+    if not code:
+        return None
+    code_no_plus = code.lstrip('+')
+    code_with_plus = f"+{code_no_plus}"
+    return models.CountryWithCurrency.objects.filter(
+        Q(country_calling_code=code) |
+        Q(country_calling_code=code_no_plus) |
+        Q(country_calling_code=code_with_plus)
+    ).first()
+
+
+def _resolve_country_for_port(data, request):
+    """Resolve CountryWithCurrency and country_name from customer, phone/calling code, or country params."""
+    from diabaApp.utils import resolve_customer_country
+    from diabaApp.auth_helper import get_authenticated_customer, get_token_from_request
+
+    c_obj = None
+    country_name = None
+
+    # 1. Explicit country_id
+    cid = data.get('country_id') or data.get('country')
+    if cid not in [None, '', 'null', 'None']:
+        try:
+            c_obj = models.CountryWithCurrency.objects.filter(id=int(cid)).first()
+        except (ValueError, TypeError):
+            c_obj = models.CountryWithCurrency.objects.filter(country_name__iexact=str(cid).strip()).first()
+
+    # 2. Customer ID or Bearer token
+    if not c_obj:
+        cust_id = data.get('customer_id') or data.get('customer') or data.get('user_id')
+        customer_obj = None
+        if cust_id not in [None, '', 'null', 'None']:
+            customer_obj = models.CustomerDetail.objects.filter(id=cust_id).first()
+        elif get_token_from_request(request):
+            customer_obj, _ = get_authenticated_customer(request, allow_body_fallback=False)
+
+        if customer_obj:
+            if customer_obj.countryCode:
+                c_obj = _match_country_by_calling_code(customer_obj.countryCode)
+            if not c_obj and customer_obj.country and str(customer_obj.country).strip() not in ['None', '', 'null']:
+                cname = str(customer_obj.country).strip()
+                country_name = cname
+                c_obj = models.CountryWithCurrency.objects.filter(
+                    Q(country_name__iexact=cname) | Q(country_iso_alphaTwo_key__iexact=cname)
+                ).first()
+
+    # 3. Explicit countryCode / calling code / mobileNumber
+    if not c_obj:
+        calling_code = data.get('countryCode') or data.get('country_calling_code')
+        c_obj = _match_country_by_calling_code(calling_code)
+
+    if not c_obj:
+        mobile = data.get('mobileNumber') or data.get('mobile_number') or data.get('phone')
+        if mobile and str(mobile).strip().startswith('+'):
+            digits = str(mobile).strip()
+            # Try matching longest calling code prefix (1-4 digits)
+            for length in (5, 4, 3, 2):
+                prefix = digits[:length]
+                c_obj = _match_country_by_calling_code(prefix)
+                if c_obj:
+                    break
+
+    # 4. Explicit countryName / currencyCode / IP fallback
+    if not c_obj:
+        explicit_name = data.get('countryName') or data.get('country_name')
+        if explicit_name not in [None, '', 'null', 'None']:
+            country_name = str(explicit_name).strip()
+            c_obj = models.CountryWithCurrency.objects.filter(
+                Q(country_name__iexact=country_name) | Q(country_iso_alphaTwo_key__iexact=country_name)
+            ).first()
+
+    if not c_obj and not country_name:
+        resolved = resolve_customer_country(
+            currency_code=data.get('currencyCode') or data.get('currency'),
+            country_calling_code=data.get('countryCode') or data.get('country_calling_code'),
+            country=data.get('countryName'),
+            ip_address=data.get('ip_address') or (request.META.get('REMOTE_ADDR') if request else None),
+            default_country='Egypt',
+        )
+        country_name = resolved
+        if resolved:
+            c_obj = models.CountryWithCurrency.objects.filter(country_name__iexact=resolved).first()
+
+    if c_obj and c_obj.country_name:
+        country_name = c_obj.country_name
+
+    return c_obj, (country_name or 'Default')
+
+
+@csrf_exempt
+@admin_token_required
+def country_port_add_admin(request):
+    """Add one or multiple ports under a CountryWithCurrency."""
+    if request.method != 'POST':
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    country_id = data.get('country_id') or data.get('country')
+    if country_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'country_id is required'}), content_type='application/json', status=400)
+
+    c_obj = models.CountryWithCurrency.objects.filter(id=country_id).first()
+    if not c_obj:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Country not found'}), content_type='application/json', status=404)
+
+    ports_input = data.get('ports')
+    if not isinstance(ports_input, list):
+        ports_input = [{
+            'port_name': data.get('port_name'),
+            'port_name_french': data.get('port_name_french'),
+            'port_code': data.get('port_code'),
+            'city': data.get('city'),
+            'is_default': data.get('is_default', False),
+            'status': data.get('status', 'Active'),
+        }]
+
+    created_ports = []
+    for item in ports_input:
+        if not isinstance(item, dict):
+            continue
+        pname = str(item.get('port_name') or '').strip()
+        if not pname:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': 'port_name is required for every port'}), content_type='application/json', status=400)
+        is_def = bool(item.get('is_default', False))
+        if is_def:
+            models.CountryPort.objects.filter(country=c_obj, is_deleted=False).update(is_default=False)
+        p_obj = models.CountryPort.objects.create(
+            country=c_obj,
+            port_name=pname,
+            port_name_french=item.get('port_name_french'),
+            port_code=item.get('port_code'),
+            city=item.get('city'),
+            is_default=is_def,
+            status=item.get('status') or 'Active',
+            is_deleted=False,
+        )
+        created_ports.append(_serialize_country_port(p_obj))
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Port(s) added successfully',
+            'data': created_ports,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@admin_token_required
+def country_port_list_admin(request):
+    """List ports for admin (optionally filtered by country_id, status, search_key)."""
+    if request.method not in ['GET', 'POST']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    qs = models.CountryPort.objects.filter(is_deleted=False).select_related('country')
+
+    country_id = data.get('country_id') or data.get('country')
+    if country_id not in [None, '', 'null', 'all']:
+        qs = qs.filter(country_id=country_id)
+
+    status_val = data.get('status')
+    if status_val not in [None, '', 'null', 'all']:
+        qs = qs.filter(status__iexact=str(status_val).strip())
+
+    search_key = data.get('search_key') or data.get('search')
+    if search_key not in [None, '', 'null']:
+        s = str(search_key).strip()
+        qs = qs.filter(
+            Q(port_name__icontains=s) |
+            Q(port_name_french__icontains=s) |
+            Q(port_code__icontains=s) |
+            Q(city__icontains=s) |
+            Q(country__country_name__icontains=s)
+        )
+
+    total_records = qs.count()
+    page_number = max(int(data.get('page_number') or 1), 1)
+    row_size = int(data.get('row_data') or 0)
+    if row_size > 0:
+        first_row = (page_number - 1) * row_size
+        page_qs = qs[first_row:first_row + row_size]
+        total_pages = int(np.ceil(total_records / row_size)) if total_records else 0
+    else:
+        page_qs = qs
+        total_pages = 1 if total_records else 0
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'data': [_serialize_country_port(p) for p in page_qs],
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@admin_token_required
+def country_port_update_admin(request):
+    """Update an existing CountryPort."""
+    if request.method != 'POST':
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    port_id = data.get('id') or data.get('port_id')
+    if port_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'id is required'}), content_type='application/json', status=400)
+
+    p_obj = models.CountryPort.objects.filter(id=port_id, is_deleted=False).first()
+    if not p_obj:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Port not found'}), content_type='application/json', status=404)
+
+    if data.get('country_id') not in [None, '', 'null']:
+        c_obj = models.CountryWithCurrency.objects.filter(id=data.get('country_id')).first()
+        if not c_obj:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Country not found'}), content_type='application/json', status=404)
+        p_obj.country = c_obj
+
+    for field in ('port_name', 'port_name_french', 'port_code', 'city', 'status'):
+        if field in data and data[field] not in [None, 'null']:
+            setattr(p_obj, field, data[field])
+
+    if 'is_default' in data and data['is_default'] is not None:
+        is_def = bool(data['is_default'])
+        if is_def:
+            models.CountryPort.objects.filter(country=p_obj.country, is_deleted=False).exclude(id=p_obj.id).update(is_default=False)
+        p_obj.is_default = is_def
+
+    p_obj.save()
+    return HttpResponse(
+        JSONRenderer().render({'status': True, 'message': 'Port updated successfully', 'data': _serialize_country_port(p_obj)}),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@admin_token_required
+def country_port_delete_admin(request):
+    """Soft-delete a CountryPort."""
+    if request.method != 'POST':
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    port_id = data.get('id') or data.get('port_id')
+    if port_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'id is required'}), content_type='application/json', status=400)
+
+    updated = models.CountryPort.objects.filter(id=port_id, is_deleted=False).update(is_deleted=True, status='Inactive')
+    if not updated:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Port not found'}), content_type='application/json', status=404)
+
+    return HttpResponse(
+        JSONRenderer().render({'status': True, 'message': 'Port deleted successfully'}),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def customer_port_list(request):
+    """
+    Return active ports for the customer's country (resolved via customer_id, Bearer token,
+    countryCode/calling code, mobileNumber, or countryName).
+    If no ports are registered for that country, returns a default fallback: "<CountryName> Port".
+    """
+    if request.method not in ['GET', 'POST']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    c_obj, country_name = _resolve_country_for_port(data, request)
+
+    ports_qs = models.CountryPort.objects.none()
+    if c_obj:
+        ports_qs = models.CountryPort.objects.filter(
+            country=c_obj,
+            status='Active',
+            is_deleted=False,
+        ).select_related('country').order_by('-is_default', 'port_name', 'id')
+
+    if ports_qs.exists():
+        serialized = [_serialize_country_port(p) for p in ports_qs]
+        default_port = serialized[0]['port_name']
+        is_fallback = False
+    else:
+        default_port = f"{country_name} Port"
+        serialized = [{
+            'id': None,
+            'country_id': c_obj.id if c_obj else None,
+            'country_name': country_name,
+            'country_calling_code': c_obj.country_calling_code if c_obj else None,
+            'port_name': default_port,
+            'port_name_french': f"Port {country_name}",
+            'port_code': None,
+            'city': None,
+            'is_default': True,
+            'is_default_fallback': True,
+            'status': 'Active',
+        }]
+        is_fallback = True
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'country_id': c_obj.id if c_obj else None,
+            'country_name': country_name,
+            'is_default_fallback': is_fallback,
+            'default_port_name': default_port,
+            'data': serialized,
+        }),
+        content_type='application/json',
+        status=200,
+    )
 
 
 @csrf_exempt
@@ -933,3 +2365,361 @@ def delivery_day_available_countries_admin(request):
 
     res = {'message': 'Invalid request method.'}
     return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=405)
+
+
+# ==============================================================================
+# COUNTRY PORT MANAGEMENT (ADMIN) & CUSTOMER PORT LOOKUP
+# ==============================================================================
+
+def _parse_port_request(request):
+    data = {}
+    if request.method == 'POST' and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                data.update(parsed)
+        except Exception:
+            pass
+    for k, v in request.GET.items():
+        data.setdefault(k, v)
+    return data
+
+
+def _serialize_country_port(port_obj):
+    return {
+        'id': port_obj.id,
+        'country_id': port_obj.country_id,
+        'country_name': port_obj.country.country_name if port_obj.country else None,
+        'country_calling_code': port_obj.country.country_calling_code if port_obj.country else None,
+        'port_name': port_obj.port_name,
+        'port_name_french': port_obj.port_name_french,
+        'port_code': port_obj.port_code,
+        'city': port_obj.city,
+        'is_default': bool(port_obj.is_default),
+        'status': port_obj.status,
+    }
+
+
+def _match_country_by_calling_code(code_raw):
+    if code_raw in [None, '', 'null', 'None']:
+        return None
+    code = str(code_raw).strip()
+    if not code:
+        return None
+    code_no_plus = code.lstrip('+')
+    code_with_plus = f"+{code_no_plus}"
+    return models.CountryWithCurrency.objects.filter(
+        Q(country_calling_code=code) |
+        Q(country_calling_code=code_no_plus) |
+        Q(country_calling_code=code_with_plus)
+    ).first()
+
+
+def _resolve_country_for_port(data, request):
+    """Resolve CountryWithCurrency and country_name from customer, phone/calling code, or country params."""
+    from diabaApp.utils import resolve_customer_country
+    from diabaApp.auth_helper import get_authenticated_customer, get_token_from_request
+
+    c_obj = None
+    country_name = None
+
+    # 1. Explicit country_id
+    cid = data.get('country_id') or data.get('country')
+    if cid not in [None, '', 'null', 'None']:
+        try:
+            c_obj = models.CountryWithCurrency.objects.filter(id=int(cid)).first()
+        except (ValueError, TypeError):
+            c_obj = models.CountryWithCurrency.objects.filter(country_name__iexact=str(cid).strip()).first()
+
+    # 2. Customer ID or Bearer token
+    if not c_obj:
+        cust_id = data.get('customer_id') or data.get('customer') or data.get('user_id')
+        customer_obj = None
+        if cust_id not in [None, '', 'null', 'None']:
+            customer_obj = models.CustomerDetail.objects.filter(id=cust_id).first()
+        elif get_token_from_request(request):
+            customer_obj, _ = get_authenticated_customer(request, allow_body_fallback=False)
+
+        if customer_obj:
+            if customer_obj.countryCode:
+                c_obj = _match_country_by_calling_code(customer_obj.countryCode)
+            if not c_obj and customer_obj.country and str(customer_obj.country).strip() not in ['None', '', 'null']:
+                cname = str(customer_obj.country).strip()
+                country_name = cname
+                c_obj = models.CountryWithCurrency.objects.filter(
+                    Q(country_name__iexact=cname) | Q(country_iso_alphaTwo_key__iexact=cname)
+                ).first()
+
+    # 3. Explicit countryCode / calling code / mobileNumber
+    if not c_obj:
+        calling_code = data.get('countryCode') or data.get('country_calling_code')
+        c_obj = _match_country_by_calling_code(calling_code)
+
+    if not c_obj:
+        mobile = data.get('mobileNumber') or data.get('mobile_number') or data.get('phone')
+        if mobile and str(mobile).strip().startswith('+'):
+            digits = str(mobile).strip()
+            # Try matching longest calling code prefix (1-4 digits)
+            for length in (5, 4, 3, 2):
+                prefix = digits[:length]
+                c_obj = _match_country_by_calling_code(prefix)
+                if c_obj:
+                    break
+
+    # 4. Explicit countryName / currencyCode / IP fallback
+    if not c_obj:
+        explicit_name = data.get('countryName') or data.get('country_name')
+        if explicit_name not in [None, '', 'null', 'None']:
+            country_name = str(explicit_name).strip()
+            c_obj = models.CountryWithCurrency.objects.filter(
+                Q(country_name__iexact=country_name) | Q(country_iso_alphaTwo_key__iexact=country_name)
+            ).first()
+
+    if not c_obj and not country_name:
+        resolved = resolve_customer_country(
+            currency_code=data.get('currencyCode') or data.get('currency'),
+            country_calling_code=data.get('countryCode') or data.get('country_calling_code'),
+            country=data.get('countryName'),
+            ip_address=data.get('ip_address') or (request.META.get('REMOTE_ADDR') if request else None),
+            default_country='Egypt',
+        )
+        country_name = resolved
+        if resolved:
+            c_obj = models.CountryWithCurrency.objects.filter(country_name__iexact=resolved).first()
+
+    if c_obj and c_obj.country_name:
+        country_name = c_obj.country_name
+
+    return c_obj, (country_name or 'Default')
+
+
+@csrf_exempt
+@admin_token_required
+def country_port_add_admin(request):
+    """Add one or multiple ports under a CountryWithCurrency."""
+    if request.method != 'POST':
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    country_id = data.get('country_id') or data.get('country')
+    if country_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'country_id is required'}), content_type='application/json', status=400)
+
+    c_obj = models.CountryWithCurrency.objects.filter(id=country_id).first()
+    if not c_obj:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Country not found'}), content_type='application/json', status=404)
+
+    ports_input = data.get('ports')
+    if not isinstance(ports_input, list):
+        ports_input = [{
+            'port_name': data.get('port_name'),
+            'port_name_french': data.get('port_name_french'),
+            'port_code': data.get('port_code'),
+            'city': data.get('city'),
+            'is_default': data.get('is_default', False),
+            'status': data.get('status', 'Active'),
+        }]
+
+    created_ports = []
+    for item in ports_input:
+        if not isinstance(item, dict):
+            continue
+        pname = str(item.get('port_name') or '').strip()
+        if not pname:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': 'port_name is required for every port'}), content_type='application/json', status=400)
+        is_def = bool(item.get('is_default', False))
+        if is_def:
+            models.CountryPort.objects.filter(country=c_obj, is_deleted=False).update(is_default=False)
+        p_obj = models.CountryPort.objects.create(
+            country=c_obj,
+            port_name=pname,
+            port_name_french=item.get('port_name_french'),
+            port_code=item.get('port_code'),
+            city=item.get('city'),
+            is_default=is_def,
+            status=item.get('status') or 'Active',
+            is_deleted=False,
+        )
+        created_ports.append(_serialize_country_port(p_obj))
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Port(s) added successfully',
+            'data': created_ports,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@admin_token_required
+def country_port_list_admin(request):
+    """List ports for admin (optionally filtered by country_id, status, search_key)."""
+    if request.method not in ['GET', 'POST']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    qs = models.CountryPort.objects.filter(is_deleted=False).select_related('country')
+
+    country_id = data.get('country_id') or data.get('country')
+    if country_id not in [None, '', 'null', 'all']:
+        qs = qs.filter(country_id=country_id)
+
+    status_val = data.get('status')
+    if status_val not in [None, '', 'null', 'all']:
+        qs = qs.filter(status__iexact=str(status_val).strip())
+
+    search_key = data.get('search_key') or data.get('search')
+    if search_key not in [None, '', 'null']:
+        s = str(search_key).strip()
+        qs = qs.filter(
+            Q(port_name__icontains=s) |
+            Q(port_name_french__icontains=s) |
+            Q(port_code__icontains=s) |
+            Q(city__icontains=s) |
+            Q(country__country_name__icontains=s)
+        )
+
+    total_records = qs.count()
+    page_number = max(int(data.get('page_number') or 1), 1)
+    row_size = int(data.get('row_data') or 0)
+    if row_size > 0:
+        first_row = (page_number - 1) * row_size
+        page_qs = qs[first_row:first_row + row_size]
+        total_pages = int(np.ceil(total_records / row_size)) if total_records else 0
+    else:
+        page_qs = qs
+        total_pages = 1 if total_records else 0
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'data': [_serialize_country_port(p) for p in page_qs],
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@admin_token_required
+def country_port_update_admin(request):
+    """Update an existing CountryPort."""
+    if request.method != 'POST':
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    port_id = data.get('id') or data.get('port_id')
+    if port_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'id is required'}), content_type='application/json', status=400)
+
+    p_obj = models.CountryPort.objects.filter(id=port_id, is_deleted=False).first()
+    if not p_obj:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Port not found'}), content_type='application/json', status=404)
+
+    if data.get('country_id') not in [None, '', 'null']:
+        c_obj = models.CountryWithCurrency.objects.filter(id=data.get('country_id')).first()
+        if not c_obj:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Country not found'}), content_type='application/json', status=404)
+        p_obj.country = c_obj
+
+    for field in ('port_name', 'port_name_french', 'port_code', 'city', 'status'):
+        if field in data and data[field] not in [None, 'null']:
+            setattr(p_obj, field, data[field])
+
+    if 'is_default' in data and data['is_default'] is not None:
+        is_def = bool(data['is_default'])
+        if is_def:
+            models.CountryPort.objects.filter(country=p_obj.country, is_deleted=False).exclude(id=p_obj.id).update(is_default=False)
+        p_obj.is_default = is_def
+
+    p_obj.save()
+    return HttpResponse(
+        JSONRenderer().render({'status': True, 'message': 'Port updated successfully', 'data': _serialize_country_port(p_obj)}),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@admin_token_required
+def country_port_delete_admin(request):
+    """Soft-delete a CountryPort."""
+    if request.method != 'POST':
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    port_id = data.get('id') or data.get('port_id')
+    if port_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'id is required'}), content_type='application/json', status=400)
+
+    updated = models.CountryPort.objects.filter(id=port_id, is_deleted=False).update(is_deleted=True, status='Inactive')
+    if not updated:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Port not found'}), content_type='application/json', status=404)
+
+    return HttpResponse(
+        JSONRenderer().render({'status': True, 'message': 'Port deleted successfully'}),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def customer_port_list(request):
+    """
+    Return active ports for the customer's country (resolved via customer_id, Bearer token,
+    countryCode/calling code, mobileNumber, or countryName).
+    If no ports are registered for that country, returns a default fallback: "<CountryName> Port".
+    """
+    if request.method not in ['GET', 'POST']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_port_request(request)
+    c_obj, country_name = _resolve_country_for_port(data, request)
+
+    ports_qs = models.CountryPort.objects.none()
+    if c_obj:
+        ports_qs = models.CountryPort.objects.filter(
+            country=c_obj,
+            status='Active',
+            is_deleted=False,
+        ).select_related('country').order_by('-is_default', 'port_name', 'id')
+
+    if ports_qs.exists():
+        serialized = [_serialize_country_port(p) for p in ports_qs]
+        default_port = serialized[0]['port_name']
+        is_fallback = False
+    else:
+        default_port = f"{country_name} Port"
+        serialized = [{
+            'id': None,
+            'country_id': c_obj.id if c_obj else None,
+            'country_name': country_name,
+            'country_calling_code': c_obj.country_calling_code if c_obj else None,
+            'port_name': default_port,
+            'port_name_french': f"Port {country_name}",
+            'port_code': None,
+            'city': None,
+            'is_default': True,
+            'is_default_fallback': True,
+            'status': 'Active',
+        }]
+        is_fallback = True
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'country_id': c_obj.id if c_obj else None,
+            'country_name': country_name,
+            'is_default_fallback': is_fallback,
+            'default_port_name': default_port,
+            'data': serialized,
+        }),
+        content_type='application/json',
+        status=200,
+    )

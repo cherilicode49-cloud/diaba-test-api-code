@@ -672,6 +672,11 @@ urlpatterns = [
     path('api/product_price_tier_save/', product_price_tier_save, name='product_price_tier_save'),
     path('api/product_price_tier_list/', product_price_tier_list, name='product_price_tier_list'),
     path('api/product_price_tier_delete/', product_price_tier_delete, name='product_price_tier_delete'),
+    path('api/admin/country_port_add/', country_port_add_admin, name='admin_country_port_add'),
+    path('api/admin/country_port_list/', country_port_list_admin, name='admin_country_port_list'),
+    path('api/admin/country_port_update/', country_port_update_admin, name='admin_country_port_update'),
+    path('api/admin/country_port_delete/', country_port_delete_admin, name='admin_country_port_delete'),
+    path('api/customer_port_list/', customer_port_list, name='customer_port_list'),
 
 ]+static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
 

@@ -38,6 +38,7 @@ from io import BytesIO
 from diabaApp.utils import track_user_activity, get_country_from_ip, resolve_customer_country
 from diabaApp.services.search_service import smart_product_search
 from diabaApp.services.pricing_service import (
+    extract_price_tiers_from_formdata,
     get_active_price_tiers,
     get_unit_price_for_quantity,
     serialize_price_tiers,
@@ -450,6 +451,12 @@ def product_model_variant_create(request):
             value_french = value_french,
         ).save()
 
+    has_prod_tiers, prod_tiers_data = extract_price_tiers_from_formdata(python_data, prefix='price_tiers')
+    if has_prod_tiers and prod_tiers_data:
+        _, tier_err = validate_and_save_price_tiers(product, prod_tiers_data, variant=None, replace=True)
+        if tier_err:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': tier_err}), content_type='application/json', status=400)
+
 
     for i in range(500):
         model_name = f'models[{i}][name]'
@@ -519,6 +526,20 @@ def product_model_variant_create(request):
                     )
                     create_variant.save()
                     variant_id = create_variant.id
+
+                    has_var_tiers, var_tiers_data = extract_price_tiers_from_formdata(
+                        python_data, prefix=f'models[{i}][variants][{j}][price_tiers]'
+                    )
+                    if has_var_tiers and var_tiers_data:
+                        _, var_tier_err = validate_and_save_price_tiers(
+                            product, var_tiers_data, variant=create_variant, replace=True
+                        )
+                        if var_tier_err:
+                            return HttpResponse(
+                                JSONRenderer().render({'status': False, 'message': var_tier_err}),
+                                content_type='application/json',
+                                status=400,
+                            )
 
                     get_vendor_data = f'models[{i}][variants][{j}][vendor]'
                     get_vendor_price = f'models[{i}][variants][{j}][vendor_price]'
@@ -801,6 +822,12 @@ def product_model_variant_update(request):
                 delete_specification = models.ProductOtherSpecification.objects.filter(product=get_product.id).exclude(id__in=get_ids)
                 delete_specification.delete()
 
+            has_prod_tiers, prod_tiers_data = extract_price_tiers_from_formdata(python_data, prefix='price_tiers')
+            if has_prod_tiers:
+                _, tier_err = validate_and_save_price_tiers(get_product, prod_tiers_data, variant=None, replace=True)
+                if tier_err:
+                    return HttpResponse(JSONRenderer().render({'status': False, 'message': tier_err}), content_type='application/json', status=400)
+
             # MODELS & VARIANTS UPDATE
             has_models_in_payload = any(k.startswith('models[') for k in python_data.keys())
             not_deleted_models_id = []
@@ -946,6 +973,21 @@ def product_model_variant_update(request):
                                 )
                                 not_deleted_variant_id.append(create_variant.id)
                                 target_variant_id = create_variant.id
+
+                            variant_tier_obj = matched_variant if matched_variant else create_variant
+                            has_var_tiers, var_tiers_data = extract_price_tiers_from_formdata(
+                                python_data, prefix=f'models[{i}][variants][{j}][price_tiers]'
+                            )
+                            if has_var_tiers:
+                                _, var_tier_err = validate_and_save_price_tiers(
+                                    get_product, var_tiers_data, variant=variant_tier_obj, replace=True
+                                )
+                                if var_tier_err:
+                                    return HttpResponse(
+                                        JSONRenderer().render({'status': False, 'message': var_tier_err}),
+                                        content_type='application/json',
+                                        status=400,
+                                    )
 
                             # Sync VendorProductPrice for this variant
                             if v_vendor_id not in [None, '', 'null']:
