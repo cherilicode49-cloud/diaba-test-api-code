@@ -2107,30 +2107,55 @@ def all_product_list(request):
         # Default behavior: Active Approved products
         query_filter = filter_condition & Q(product_verification='Approved')
 
-    # Apply smart search across base & filtered querysets when search_key is provided
+    # Apply smart search once, then compute counts & main_qs from matched IDs
     has_search = search_key not in [None, '', 'null'] and str(search_key).strip() != ''
     if has_search:
-        base_qs = smart_product_search(search_key, base_queryset=models.ProductDetail.objects.filter(filter_condition))
-        main_qs = smart_product_search(search_key, base_queryset=models.ProductDetail.objects.filter(query_filter))
+        searched_qs = smart_product_search(search_key, base_queryset=models.ProductDetail.objects.filter(filter_condition))
+        matched_ids = list(searched_qs.values_list('id', flat=True))
+        if matched_ids:
+            id_qs = models.ProductDetail.objects.filter(id__in=matched_ids)
+            counts_agg = id_qs.aggregate(
+                total_bulk_records=Count('id', filter=Q(status='bulk')),
+                total_yuwi_go_records=Count(
+                    'id',
+                    filter=Q(status='yuwi_go') | Q(status='yiwu_go') | Q(product_added_from='yuwi_go') | Q(product_added_from='yiwu_go'),
+                ),
+                total_active_records=Count('id', filter=Q(product_verification='Approved', status__iexact='Active')),
+                total_inactive_records=Count('id', filter=Q(status__iexact='Inactive')),
+            )
+            total_bulk_records = counts_agg['total_bulk_records']
+            total_yuwi_go_records = counts_agg['total_yuwi_go_records']
+            total_active_records = counts_agg['total_active_records']
+            total_inactive_records = counts_agg['total_inactive_records']
+            order_whens = [When(id=pid, then=Value(idx)) for idx, pid in enumerate(matched_ids)]
+            main_qs = (
+                models.ProductDetail.objects.filter(id__in=matched_ids)
+                .filter(query_filter)
+                .annotate(_s_order=Case(*order_whens, default=Value(len(matched_ids)), output_field=IntegerField()))
+                .order_by('_s_order')
+            )
+        else:
+            total_bulk_records = 0
+            total_yuwi_go_records = 0
+            total_active_records = 0
+            total_inactive_records = 0
+            main_qs = models.ProductDetail.objects.none()
     else:
         base_qs = models.ProductDetail.objects.filter(filter_condition)
+        counts_agg = base_qs.aggregate(
+            total_bulk_records=Count('id', filter=Q(status='bulk')),
+            total_yuwi_go_records=Count(
+                'id',
+                filter=Q(status='yuwi_go') | Q(status='yiwu_go') | Q(product_added_from='yuwi_go') | Q(product_added_from='yiwu_go'),
+            ),
+            total_active_records=Count('id', filter=Q(product_verification='Approved', status__iexact='Active')),
+            total_inactive_records=Count('id', filter=Q(status__iexact='Inactive')),
+        )
+        total_bulk_records = counts_agg['total_bulk_records']
+        total_yuwi_go_records = counts_agg['total_yuwi_go_records']
+        total_active_records = counts_agg['total_active_records']
+        total_inactive_records = counts_agg['total_inactive_records']
         main_qs = models.ProductDetail.objects.filter(query_filter).order_by('-id')
-
-    # Counts
-    total_bulk_records = base_qs.filter(status='bulk').count()
-
-    total_yuwi_go_records = base_qs.filter(
-        Q(status='yuwi_go') | Q(status='yiwu_go') | Q(product_added_from='yuwi_go') | Q(product_added_from='yiwu_go')
-    ).count()
-
-    total_active_records = base_qs.filter(
-        product_verification='Approved',
-        status__iexact='Active'
-    ).count()
-
-    total_inactive_records = base_qs.filter(
-        status__iexact='Inactive'
-    ).count()
 
     total_records = main_qs.count()
 

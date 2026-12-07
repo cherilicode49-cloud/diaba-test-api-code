@@ -121,11 +121,11 @@ def expand_search_terms(search_text):
     normalized = re.sub(r"[^\w\sÀ-ÿ-]", " ", raw.lower())
     words = [w.strip("-_") for w in normalized.split() if w.strip("-_")]
 
-    # Filter tiny French/English stop words when other meaningful words exist
-    stop_words = {"de", "du", "la", "le", "les", "et", "en", "of", "the", "and", "for", "a", "an"}
-    meaningful = [w for w in words if w not in stop_words and (len(w) >= 2 or w.isdigit())]
+    # Filter tiny French/English stop words and single-char tokens when longer meaningful words exist
+    stop_words = {"de", "du", "la", "le", "les", "et", "en", "of", "the", "and", "for", "a", "an", "au", "aux", "des"}
+    meaningful = [w for w in words if w not in stop_words and len(w) >= 2]
     if not meaningful:
-        meaningful = words
+        meaningful = [w for w in words if w not in stop_words and (len(w) >= 2 or w.isdigit())] or words
 
     direct_groups = []
     broad_groups = []
@@ -258,6 +258,18 @@ def smart_product_search(search_text, base_queryset=None, limit=None):
             return rows if rows else None
         return tier_qs if tier_qs.exists() else None
 
+    # 0. Fast exact phrase / SKU / refpro hit for multi-word queries (zero M2M tag joins)
+    if len(direct_groups) >= 2:
+        exact_phrase_q = (
+            Q(product_name__unaccent__icontains=raw)
+            | Q(product_name_french__unaccent__icontains=raw)
+            | Q(product_code__unaccent__icontains=raw)
+            | Q(refpro__unaccent__icontains=raw)
+        )
+        hit = _pick(_rank_and_order(qs.filter(exact_phrase_q), raw, direct_groups, default_rank=100))
+        if hit is not None:
+            return hit
+
     # 1. Direct terms on structured fields (no description noise, no loose synonym noise)
     direct_and_q = Q()
     for terms in direct_groups:
@@ -282,12 +294,15 @@ def smart_product_search(search_text, base_queryset=None, limit=None):
     if hit is not None:
         return hit
 
-    # 4. If multi-word AND was too strict, try OR across words on structured fields
+    # 4. If multi-word AND was too strict, try OR across the most distinctive words (>= 3 chars)
     if len(broad_groups) > 1:
+        or_groups = [g for g in broad_groups if any(len(str(t)) >= 3 for t in g)] or broad_groups
+        if len(or_groups) > 4:
+            or_groups = sorted(or_groups, key=lambda g: max((len(str(t)) for t in g), default=0), reverse=True)[:4]
         or_query = Q()
-        for terms in broad_groups:
+        for terms in or_groups:
             or_query |= _build_word_field_q(terms, include_description=False)
-        hit = _pick(_rank_and_order(qs.filter(or_query), raw, broad_groups, default_rank=20))
+        hit = _pick(_rank_and_order(qs.filter(or_query), raw, or_groups, default_rank=20))
         if hit is not None:
             return hit
 

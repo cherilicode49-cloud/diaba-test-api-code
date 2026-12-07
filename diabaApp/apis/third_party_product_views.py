@@ -912,6 +912,49 @@ def compare_product_flow(request):
     }, status=200, json_dumps_params={'indent': 2})
 
 
+def _safe_float_price(val):
+    if val is None or str(val).strip() in ["", "null", "None"]:
+        return None
+    try:
+        v = float(str(val).replace(",", "").strip())
+        return v if v > 0 else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _resolve_yiwugo_cny_price(detail_vo, detail_data, item, base):
+    """
+    Resolve the product's unit price in CNY (yuan) and detect if Yiwugo's sellPrice/sku.price
+    is denominated in fen (1/100 CNY).
+    Returns (raw_price_cny: float, sku_price_divisor: float).
+    """
+    unit_p = _safe_float_price(detail_data.get("unitprice"))
+    detail_sell = _safe_float_price(detail_vo.get("sellPrice"))
+    item_sell = _safe_float_price(item.get("sell_price"))
+    base_sell = _safe_float_price(base.get("sellPrice"))
+
+    # If both unitprice (CNY yuan) and sellPrice exist, detect 100x fen scaling
+    if unit_p is not None:
+        if detail_sell is not None and 80 <= (detail_sell / unit_p) <= 120:
+            return unit_p, 100.0
+        return unit_p, 1.0
+
+    # No unitprice: check detail_sell (usually yuan, occasionally integer fen >= 1000 ending in 00)
+    if detail_sell is not None:
+        if detail_sell >= 1000 and float(detail_sell).is_integer() and int(detail_sell) % 100 == 0:
+            return round(detail_sell / 100.0, 2), 100.0
+        return detail_sell, 1.0
+
+    # List endpoint (prslist) sellPrice is in fen (e.g. 500 = 5.00 CNY)
+    fallback_sell = item_sell if item_sell is not None else base_sell
+    if fallback_sell is not None:
+        if fallback_sell >= 100 and float(fallback_sell).is_integer():
+            return round(fallback_sell / 100.0, 2), 100.0
+        return fallback_sell, 1.0
+
+    return 0.0, 1.0
+
+
 def _convert_cny_to_usd(amount, rate=YIWUGO_CNY_TO_USD_RATE):
     """Convert a CNY amount to USD using the configured rate (default: 7 CNY = 1 USD)."""
     if amount is None or str(amount).strip() in ["", "null", "None"]:
@@ -1802,15 +1845,7 @@ def _extract_product_payload(item, detail_data=None):
         or base.get("goodsModel")
         or ""
     )
-    raw_price_cny = (
-        detail_vo.get("sellPrice")
-        if detail_vo.get("sellPrice") not in [None, "", "null"]
-        else detail_data.get("unitprice")
-        if detail_data.get("unitprice") not in [None, "", "null"]
-        else item.get("sell_price")
-        if item.get("sell_price") not in [None, "", "null"]
-        else base.get("sellPrice")
-    )
+    raw_price_cny, sku_price_divisor = _resolve_yiwugo_cny_price(detail_vo, detail_data, item, base)
     min_order_qty = (
         detail_vo.get("startNumber")
         or detail_data.get("smallnum")
@@ -1864,6 +1899,7 @@ def _extract_product_payload(item, detail_data=None):
         "raw_title": raw_title,
         "goods_code": str(goods_code).strip(),
         "raw_price_cny": raw_price_cny,
+        "sku_price_divisor": sku_price_divisor,
         "min_order_quantity": dims_and_qty["min_order_quantity"],
         "max_order_quantity": dims_and_qty["max_order_quantity"],
         "available_quantity": dims_and_qty["available_quantity"],
@@ -2141,8 +2177,13 @@ def _import_single_yuwi_go_product(
                 )
                 variant_objs = []
                 sku_data_list = []
+                sku_price_divisor = float(normalized.get("sku_price_divisor") or 1.0)
                 for variant_name, sku in sku_pairs:
-                    sku_cny = sku.get("price") if sku.get("price") not in [None, "", "null"] else normalized["raw_price_cny"]
+                    raw_sku_p = _safe_float_price(sku.get("price"))
+                    if raw_sku_p is not None:
+                        sku_cny = round(raw_sku_p / sku_price_divisor, 2)
+                    else:
+                        sku_cny = normalized["raw_price_cny"]
                     variant_price_usd = _convert_cny_to_usd(sku_cny, cny_rate)
                     variant_prices.append(variant_price_usd)
                     sku_pic = _normalize_yiwugo_image_url(sku.get("picture"))
