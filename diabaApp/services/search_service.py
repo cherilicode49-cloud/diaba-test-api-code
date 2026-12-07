@@ -175,7 +175,13 @@ def _build_word_field_q(terms, include_description=False):
 
 
 def _rank_and_order(queryset, raw, term_groups, default_rank=30):
-    """Annotates relevance rank (exact title > category/subcategory/tag > description) and orders."""
+    """Annotates relevance rank (prefix > exact title > category/subcategory/tag > other) and orders."""
+    prefix_q = (
+        Q(product_name__unaccent__istartswith=raw)
+        | Q(product_name_french__unaccent__istartswith=raw)
+        | Q(product_code__unaccent__istartswith=raw)
+        | Q(refpro__unaccent__istartswith=raw)
+    )
     name_exact_q = (
         Q(product_name__unaccent__icontains=raw)
         | Q(product_name_french__unaccent__icontains=raw)
@@ -196,6 +202,7 @@ def _rank_and_order(queryset, raw, term_groups, default_rank=30):
     return (
         queryset.annotate(
             search_rank=Case(
+                When(prefix_q, then=Value(120)),
                 When(name_exact_q, then=Value(100)),
                 When(cat_tag_q, then=Value(60)),
                 default=Value(default_rank),

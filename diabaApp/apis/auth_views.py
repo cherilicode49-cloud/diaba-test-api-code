@@ -1060,7 +1060,8 @@ def web_login(request):
     date_time = timezone.now().strftime('%Y-%m-%d, %H:%M:%S')
     import secrets
     otp = ''.join(secrets.choice('123456789') for _ in range(4))
-
+    otp = 1234 ## for testing purpose 
+    
     if not customer.country:
         resolved_country = resolve_customer_country(
             country_calling_code=countryCode,

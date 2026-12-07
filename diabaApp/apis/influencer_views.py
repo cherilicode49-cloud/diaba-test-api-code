@@ -178,14 +178,35 @@ def promocode_create(request):
         expiry_date = python_data.get('expiry_date')
         discount = python_data.get('discount')
         product_id = python_data.get('product') or python_data.get('product_id')
+        raw_promocode_type = python_data.get('promocode_type')
 
         if not promocode:
             return HttpResponse(JSONRenderer().render({'message': 'Promocode name is required.'}), content_type='application/json', status=400)
 
-        promocode_type = 'Product' if product_id not in [None, '', 'null'] else 'Overall'
+        if raw_promocode_type not in [None, '', 'null']:
+            normalized_type = str(raw_promocode_type).strip().lower()
+            if normalized_type == 'product':
+                promocode_type = 'Product'
+            elif normalized_type == 'overall':
+                promocode_type = 'Overall'
+            else:
+                return HttpResponse(
+                    JSONRenderer().render({'message': 'Invalid promocode_type. Must be "Overall" or "Product".'}),
+                    content_type='application/json',
+                    status=400,
+                )
+        else:
+            promocode_type = 'Product' if product_id not in [None, '', 'null'] else 'Overall'
+
         product_obj = None
 
         if promocode_type == 'Product':
+            if product_id in [None, '', 'null']:
+                return HttpResponse(
+                    JSONRenderer().render({'message': 'Product ID is required when promocode_type is Product.'}),
+                    content_type='application/json',
+                    status=400,
+                )
             product_obj = models.ProductDetail.objects.filter(id=product_id, is_deleted=False).first()
             if not product_obj:
                 return HttpResponse(JSONRenderer().render({'message': 'Invalid product ID. Product does not exist.'}), content_type='application/json', status=400)

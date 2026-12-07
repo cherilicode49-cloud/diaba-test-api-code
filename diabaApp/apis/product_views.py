@@ -1515,6 +1515,103 @@ def product_search(request):
 
 
 
+def _expand_product_with_related(base_qs, product_obj):
+    """Return clicked product first, followed by same-subcategory and same-category products."""
+    if not product_obj:
+        return base_qs.none()
+    rel_q = Q(id=product_obj.id)
+    if product_obj.subcategory_id:
+        rel_q |= Q(subcategory_id=product_obj.subcategory_id)
+    if product_obj.category_id:
+        rel_q |= Q(category_id=product_obj.category_id)
+    whens = [When(id=product_obj.id, then=Value(0))]
+    if product_obj.subcategory_id:
+        whens.append(When(subcategory_id=product_obj.subcategory_id, then=Value(1)))
+    if product_obj.category_id:
+        whens.append(When(category_id=product_obj.category_id, then=Value(2)))
+    return (
+        base_qs.filter(rel_q)
+        .annotate(
+            click_rank=Case(*whens, default=Value(3), output_field=IntegerField())
+        )
+        .distinct()
+        .order_by('click_rank', 'product_name')
+    )
+
+
+def _expand_tag_with_fallback(base_qs, tag_id, search_text=None):
+    """Return products for tag_id, expanding with smart_product_search when tag has fewer than 5 items."""
+    tag_qs = base_qs.filter(tag__id=tag_id).distinct()
+    has_search = search_text not in [None, '', 'null'] and str(search_text).strip() != ''
+    if tag_qs.count() >= 5:
+        if has_search:
+            refined = smart_product_search(search_text, base_queryset=tag_qs)
+            return refined if refined.exists() else tag_qs
+        return tag_qs
+
+    tag_obj = models.ProductTag.objects.filter(id=tag_id).first()
+    fallback_query = (tag_obj.tag if tag_obj and tag_obj.tag else '') or (str(search_text).strip() if has_search else '')
+    if not fallback_query:
+        return tag_qs
+
+    smart_qs = smart_product_search(fallback_query, base_queryset=base_qs)
+    tag_ids = list(tag_qs.values_list('id', flat=True))
+    smart_ids = [pid for pid in smart_qs.values_list('id', flat=True) if pid not in tag_ids]
+    combined_ids = tag_ids + smart_ids
+    if not combined_ids:
+        return tag_qs
+    order_whens = [When(id=pid, then=Value(idx)) for idx, pid in enumerate(combined_ids)]
+    return (
+        base_qs.filter(id__in=combined_ids)
+        .annotate(_tag_order=Case(*order_whens, default=Value(len(combined_ids)), output_field=IntegerField()))
+        .order_by('_tag_order')
+    )
+
+
+def _get_category_subcategory_suggestions(search, country_id, limit=5):
+    """Return matching CategoryDetail and SubCategoryDetail items that have active products in country_id."""
+    from diabaApp.services.search_service import expand_search_terms
+    raw, direct_groups, _ = expand_search_terms(search)
+    if not raw or not direct_groups:
+        return [], []
+
+    cat_q = Q()
+    subcat_q = Q()
+    for terms in direct_groups:
+        t_cat_q = Q()
+        t_sub_q = Q()
+        for t in terms:
+            t_cat_q |= Q(category__unaccent__icontains=t) | Q(category_french__unaccent__icontains=t)
+            t_sub_q |= Q(subcategory__unaccent__icontains=t) | Q(subcategory_french__unaccent__icontains=t)
+        cat_q &= t_cat_q
+        subcat_q &= t_sub_q
+
+    active_cat_ids = models.ProductDetail.objects.filter(
+        available_country__id=country_id, status='Active', category__isnull=False
+    ).values_list('category_id', flat=True).distinct()
+    active_sub_ids = models.ProductDetail.objects.filter(
+        available_country__id=country_id, status='Active', subcategory__isnull=False
+    ).values_list('subcategory_id', flat=True).distinct()
+
+    categories = list(
+        models.CategoryDetail.objects.filter(id__in=active_cat_ids)
+        .filter(cat_q)
+        .values('id', 'category', 'category_french')[:limit]
+    )
+    for c in categories:
+        c['type'] = 'Category'
+
+    subcategories = list(
+        models.SubCategoryDetail.objects.filter(id__in=active_sub_ids)
+        .filter(subcat_q)
+        .values('id', 'subcategory', 'subcategory_french', 'category_id')[:limit]
+    )
+    for s in subcategories:
+        s['type'] = 'Subcategory'
+
+    return categories, subcategories
+
+
 def get_product_result(
     tag,
     country,
@@ -1530,22 +1627,12 @@ def get_product_result(
     has_search = search not in [None, '', 'null'] and str(search).strip() != ''
 
     if search_by == "Tag" and tag not in [None, '', 'null']:
-        tag_qs = base_qs.filter(tag__id=tag).distinct()
-        if has_search:
-            refined = smart_product_search(search, base_queryset=tag_qs)
-            result_qs = refined if refined.exists() else tag_qs
-        else:
-            result_qs = tag_qs
+        result_qs = _expand_tag_with_fallback(base_qs, tag, search_text=search if has_search else None)
     elif has_search:
         result_qs = smart_product_search(search, base_queryset=base_qs)
     elif tag not in [None, '', 'null']:
         product = models.ProductDetail.objects.filter(id=tag).first()
-        if product and search_by == "product_french" and product.product_name_french:
-            result_qs = base_qs.filter(product_name_french__unaccent__icontains=product.product_name_french).distinct()
-        elif product and product.product_name:
-            result_qs = base_qs.filter(product_name__unaccent__icontains=product.product_name).distinct()
-        else:
-            result_qs = base_qs.none()
+        result_qs = _expand_product_with_related(base_qs, product)
     else:
         result_qs = base_qs.none()
 
@@ -1663,6 +1750,11 @@ def product_search_by_tag(request):
         ).data
 
         # =====================================
+        # CATEGORY & SUBCATEGORY SUGGESTIONS
+        # =====================================
+        cat_suggestions, subcat_suggestions = _get_category_subcategory_suggestions(search, country)
+
+        # =====================================
         # TAG FOUND
         # =====================================
 
@@ -1681,6 +1773,8 @@ def product_search_by_tag(request):
                     'status': True,
                     'search_by': 'Tag',
                     'data': serializer,
+                    'categories': cat_suggestions,
+                    'subcategories': subcat_suggestions,
                     'products': products
                 }),
                 content_type='application/json',
@@ -1721,6 +1815,8 @@ def product_search_by_tag(request):
                     'status': True,
                     'search_by': 'product_english',
                     'data': serializer,
+                    'categories': cat_suggestions,
+                    'subcategories': subcat_suggestions,
                     'products': products
                 }),
                 content_type='application/json',
@@ -1818,7 +1914,30 @@ def product_search_by_tag(request):
                     'status': True,
                     'search_by': 'product_french',
                     'data': serializer,
+                    'categories': cat_suggestions,
+                    'subcategories': subcat_suggestions,
                     'products': products
+                }),
+                content_type='application/json',
+                status=200
+            )
+
+        if cat_suggestions or subcat_suggestions:
+            fallback_products = get_product_result(
+                tag=None,
+                country=country,
+                search_by="Category" if cat_suggestions else "Subcategory",
+                search=search,
+                country_name=country_name,
+            )
+            return HttpResponse(
+                JSONRenderer().render({
+                    'status': True,
+                    'search_by': 'Category' if cat_suggestions else 'Subcategory',
+                    'data': cat_suggestions or subcat_suggestions,
+                    'categories': cat_suggestions,
+                    'subcategories': subcat_suggestions,
+                    'products': fallback_products,
                 }),
                 content_type='application/json',
                 status=200
@@ -1829,6 +1948,8 @@ def product_search_by_tag(request):
                 'status': True,
                 'search_by': '',
                 'data': [],
+                'categories': [],
+                'subcategories': [],
                 'products': []
             }),
             content_type='application/json',
@@ -1852,9 +1973,32 @@ def product_search_suggestion(request):
     if request.method == "POST":
         python_data = JSONParser().parse(io.BytesIO(request.body))
         search = python_data.get('search')
+        base_qs = models.ProductDetail.objects.filter(status='Active')
+
+        country_id = python_data.get('country')
+        if country_id not in [None, '', 'null']:
+            try:
+                base_qs = base_qs.filter(available_country__id=int(country_id))
+            except (ValueError, TypeError):
+                pass
+        else:
+            currency_code = python_data.get('currencyCode')
+            country_calling_code = python_data.get('countryCallingCode')
+            country_name_param = python_data.get('countryName')
+            if any(v not in [None, '', 'null'] for v in (currency_code, country_calling_code, country_name_param)):
+                resolved_country = resolve_customer_country(
+                    currency_code=currency_code,
+                    country_calling_code=country_calling_code,
+                    country=country_name_param,
+                    ip_address=python_data.get('ip_address'),
+                    default_country=None,
+                )
+                if resolved_country:
+                    base_qs = base_qs.filter(available_country__country_name__iexact=resolved_country)
+
         product_list = smart_product_search(
             search,
-            base_queryset=models.ProductDetail.objects.filter(status='Active'),
+            base_queryset=base_qs,
             limit=15,
         )
         product_serializer = ProductNameSerializer(product_list, many=True).data
@@ -5128,20 +5272,26 @@ def product_list_tag_result(request):
             # =======================================================
             # TAG / SEARCH BY FILTER (FIXED & LINKED TO BASE QUERY)
             # =======================================================
+            clicked_product_obj = None
+            sparse_tag_id = None
             if tag not in [None, '', 'null']:
                 search_query = Q()
 
                 if search_by == "Tag":
-                    search_query &= Q(tag__id=tag)
+                    sparse_tag_id = tag
+                elif search_by == "Category":
+                    try:
+                        search_query &= Q(category_id=int(tag))
+                    except (ValueError, TypeError):
+                        search_query &= Q(category__category__unaccent__iexact=str(tag))
+                elif search_by == "Subcategory":
+                    try:
+                        search_query &= Q(subcategory_id=int(tag))
+                    except (ValueError, TypeError):
+                        search_query &= Q(subcategory__subcategory__unaccent__iexact=str(tag))
                 elif not has_search_text:
-                    if search_by == "product_english":
-                        product_obj = models.ProductDetail.objects.filter(id=tag).first()
-                        if product_obj:
-                            search_query &= Q(product_name__icontains=product_obj.product_name)
-                    elif search_by == "product_french":
-                        product_obj = models.ProductDetail.objects.filter(id=tag).first()
-                        if product_obj and product_obj.product_name_french:
-                            search_query &= Q(product_name_french__icontains=product_obj.product_name_french)
+                    if search_by in ("product_english", "product_french"):
+                        clicked_product_obj = models.ProductDetail.objects.filter(id=tag).first()
 
                 base_country_query &= search_query
 
@@ -5161,7 +5311,11 @@ def product_list_tag_result(request):
             # =====================================
             # SMART MULTI-FIELD & FUZZY SEARCH
             # =====================================
-            if search_clean:
+            if sparse_tag_id is not None:
+                tag_result = _expand_tag_with_fallback(products, sparse_tag_id, search_text=search if has_search_text else None)
+            elif clicked_product_obj is not None:
+                tag_result = _expand_product_with_related(products, clicked_product_obj)
+            elif search_clean:
                 tag_result = smart_product_search(search, base_queryset=products)
             else:
                 tag_result = products.distinct().order_by('product_name')

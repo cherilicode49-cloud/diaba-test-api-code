@@ -219,6 +219,8 @@ def guess_type_and_schema(pname):
         return {'type': 'integer', 'example': 1, 'description': f'Identifier or count ({pname})'}
     if lower in ['platform']:
         return {'type': 'string', 'enum': ['android', 'ios'], 'example': 'android', 'description': 'Target mobile platform (android or ios)'}
+    if lower in ['promocode_type']:
+        return {'type': 'string', 'enum': ['Overall', 'Product'], 'example': 'Overall', 'description': 'Promocode type ("Overall" for storewide or "Product" for product-specific)'}
     if lower in ['app_version', 'latest_version', 'min_supported_version']:
         return {'type': 'string', 'example': '1.0.0', 'description': f'Semantic version string ({pname})'}
     if lower in ['store_url']:
