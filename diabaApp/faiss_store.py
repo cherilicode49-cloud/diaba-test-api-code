@@ -365,6 +365,25 @@ def get_product_text_index():
     return TEXT_PRODUCT_INDEX, TEXT_PRODUCT_IDS
 
 
+def warmup_faiss_index_async():
+    """Start building FAISS image index in background without blocking the HTTP request."""
+    global FAISS_REBUILDING
+    if FAISS_INDEX is not None or FAISS_REBUILDING:
+        return
+
+    def _warm():
+        global FAISS_REBUILDING
+        try:
+            FAISS_REBUILDING = True
+            build_faiss_index()
+        except Exception as e:
+            print("FAISS warmup error =====>", e)
+        finally:
+            FAISS_REBUILDING = False
+
+    threading.Thread(target=_warm, daemon=True).start()
+
+
 def ai_semantic_search_ids(query_text, top_k=30, min_text_score=0.62, min_image_score=0.23):
     """
     Multimodal AI product search using CLIP + FAISS:
@@ -401,8 +420,13 @@ def ai_semantic_search_ids(query_text, top_k=30, min_text_score=0.62, min_image_
             pid = int(text_ids[idx])
             scores_by_pid[pid] = max(scores_by_pid.get(pid, 0.0), float(score))
 
-    # 2. Multimodal text-to-image search (reuses existing product image vectors)
-    img_idx, img_ids = get_faiss_index()
+    # 2. Multimodal text-to-image search (non-blocking: triggers background warmup if not yet built)
+    if FAISS_INDEX is None:
+        warmup_faiss_index_async()
+        img_idx, img_ids = None, None
+    else:
+        with FAISS_LOCK:
+            img_idx, img_ids = FAISS_INDEX, PRODUCT_IDS
     if img_idx is not None and img_ids is not None and len(img_ids) > 0:
         k = min(top_k * 3, len(img_ids))
         dists, idxs = img_idx.search(q_vec, k)

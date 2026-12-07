@@ -1617,24 +1617,28 @@ def get_product_result(
     country,
     search_by,
     search,
-    country_name
+    country_name,
+    limit=20,
 ):
     """Resolve matching products for product_search_by_tag without collapsing broad queries to 1 item."""
     base_qs = models.ProductDetail.objects.filter(
         available_country__id=country,
         status='Active'
-    )
+    ).select_related('category', 'subcategory', 'country_of_origin')
     has_search = search not in [None, '', 'null'] and str(search).strip() != ''
 
     if search_by == "Tag" and tag not in [None, '', 'null']:
         result_qs = _expand_tag_with_fallback(base_qs, tag, search_text=search if has_search else None)
     elif has_search:
-        result_qs = smart_product_search(search, base_queryset=base_qs)
+        result_qs = smart_product_search(search, base_queryset=base_qs, limit=limit)
     elif tag not in [None, '', 'null']:
         product = models.ProductDetail.objects.filter(id=tag).first()
         result_qs = _expand_product_with_related(base_qs, product)
     else:
         result_qs = base_qs.none()
+
+    if limit and result_qs is not None:
+        result_qs = result_qs[:limit]
 
     return ProductSearchSerializer(
         result_qs,
@@ -1782,16 +1786,18 @@ def product_search_by_tag(request):
             )
 
         # =====================================
-        # ENGLISH PRODUCT SEARCH
+        # ENGLISH & FRENCH BILINGUAL PRODUCT SEARCH (single pass)
         # =====================================
 
-        product_queryset = smart_product_search(
-            search,
-            base_queryset=models.ProductDetail.objects.filter(
-                available_country__id=country,
-                status='Active',
-            ),
-            limit=15,
+        product_queryset = list(
+            smart_product_search(
+                search,
+                base_queryset=models.ProductDetail.objects.filter(
+                    available_country__id=country,
+                    status='Active',
+                ).select_related('category', 'subcategory', 'country_of_origin'),
+                limit=15,
+            )
         )
 
         serializer = DummyTagProductNameEnglishSerializer(
@@ -1802,13 +1808,11 @@ def product_search_by_tag(request):
 
         if serializer:
 
-            products = get_product_result(
-                tag=serializer[0]['id'],
-                country=country,
-                search_by="product_english",
-                search=search,
-                country_name=country_name
-            )
+            products = ProductSearchSerializer(
+                product_queryset,
+                many=True,
+                context={'country': country_name}
+            ).data
 
             return HttpResponse(
                 JSONRenderer().render({
