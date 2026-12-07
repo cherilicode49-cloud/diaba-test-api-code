@@ -2110,7 +2110,11 @@ def all_product_list(request):
     # Apply smart search once, then compute counts & main_qs from matched IDs
     has_search = search_key not in [None, '', 'null'] and str(search_key).strip() != ''
     if has_search:
-        searched_qs = smart_product_search(search_key, base_queryset=models.ProductDetail.objects.filter(filter_condition))
+        searched_qs = smart_product_search(
+            search_key,
+            base_queryset=models.ProductDetail.objects.filter(filter_condition),
+            enable_ai=False,
+        )
         matched_ids = list(searched_qs.values_list('id', flat=True))
         if matched_ids:
             id_qs = models.ProductDetail.objects.filter(id__in=matched_ids)
@@ -2127,19 +2131,32 @@ def all_product_list(request):
             total_yuwi_go_records = counts_agg['total_yuwi_go_records']
             total_active_records = counts_agg['total_active_records']
             total_inactive_records = counts_agg['total_inactive_records']
-            order_whens = [When(id=pid, then=Value(idx)) for idx, pid in enumerate(matched_ids)]
-            main_qs = (
+            filtered_ids = list(
                 models.ProductDetail.objects.filter(id__in=matched_ids)
                 .filter(query_filter)
-                .annotate(_s_order=Case(*order_whens, default=Value(len(matched_ids)), output_field=IntegerField()))
-                .order_by('_s_order')
+                .values_list('id', flat=True)
             )
+            filtered_set = set(filtered_ids)
+            ordered_filtered_ids = [pid for pid in matched_ids if pid in filtered_set]
+            total_records = len(ordered_filtered_ids)
+            page_ids = ordered_filtered_ids[first_row:last_row]
+            if page_ids:
+                page_whens = [When(id=pid, then=Value(idx)) for idx, pid in enumerate(page_ids)]
+                all_product = (
+                    models.ProductDetail.objects.filter(id__in=page_ids)
+                    .select_related('category', 'subcategory', 'vendor')
+                    .annotate(_p_order=Case(*page_whens, default=Value(len(page_ids)), output_field=IntegerField()))
+                    .order_by('_p_order')
+                )
+            else:
+                all_product = models.ProductDetail.objects.none()
         else:
             total_bulk_records = 0
             total_yuwi_go_records = 0
             total_active_records = 0
             total_inactive_records = 0
-            main_qs = models.ProductDetail.objects.none()
+            total_records = 0
+            all_product = models.ProductDetail.objects.none()
     else:
         base_qs = models.ProductDetail.objects.filter(filter_condition)
         counts_agg = base_qs.aggregate(
@@ -2156,8 +2173,8 @@ def all_product_list(request):
         total_active_records = counts_agg['total_active_records']
         total_inactive_records = counts_agg['total_inactive_records']
         main_qs = models.ProductDetail.objects.filter(query_filter).order_by('-id')
-
-    total_records = main_qs.count()
+        total_records = main_qs.count()
+        all_product = main_qs.select_related('category', 'subcategory', 'vendor')[first_row:last_row]
 
     total_pending_records = cache.get_or_set(
         'total_pending_product_records',
@@ -2176,8 +2193,7 @@ def all_product_list(request):
         30
     )
 
-    # Product List with select_related for related serializer lookups
-    all_product = main_qs.select_related('category', 'subcategory', 'vendor')[first_row:last_row]
+    # Product List (already sliced & select_related above)
 
     all_product_list_p = list(all_product)
     product_ids = [p.id for p in all_product_list_p]
