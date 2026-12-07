@@ -284,5 +284,22 @@ def smart_product_search(search_text, base_queryset=None, limit=None):
     if strict_fuzzy.exists():
         return strict_fuzzy[:limit] if limit else strict_fuzzy
 
+    # 6. AI Multimodal Semantic Search (CLIP text-to-text + text-to-image via FAISS)
+    try:
+        from diabaApp.faiss_store import ai_semantic_search_ids
+        ai_ids = ai_semantic_search_ids(raw, top_k=limit or 30)
+        if ai_ids:
+            order_whens = [When(id=pid, then=Value(idx)) for idx, pid in enumerate(ai_ids)]
+            ai_qs = (
+                qs.filter(id__in=ai_ids)
+                .annotate(ai_rank=Case(*order_whens, default=Value(len(ai_ids)), output_field=IntegerField()))
+                .distinct()
+                .order_by("ai_rank")
+            )
+            if ai_qs.exists():
+                return ai_qs[:limit] if limit else ai_qs
+    except Exception as exc:
+        logger.warning("AI semantic search fallback error: %s", exc)
+
     relaxed_fuzzy = fuzzy_qs.filter(best_sim__gt=0.18).distinct().order_by("-best_sim", "product_name")
     return relaxed_fuzzy[:limit] if limit else relaxed_fuzzy

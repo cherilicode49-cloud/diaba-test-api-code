@@ -29,6 +29,11 @@ FAISS_REBUILDING = False
 CACHE_CATEGORIES = []
 TEXT_FEATURES = None
 
+TEXT_PRODUCT_INDEX = None
+TEXT_PRODUCT_IDS = None
+TEXT_PRODUCT_LOCK = Lock()
+TEXT_PRODUCT_BUILDING = False
+
 device = "cuda" if (torch and torch.cuda.is_available()) else "cpu"
 try:
     if clip:
@@ -289,3 +294,125 @@ def preload_clip_categories():
         )
 
     return CACHE_CATEGORIES, TEXT_FEATURES
+
+
+def _build_product_text_index():
+    """Build an in-memory 512-d CLIP text FAISS index over active non-deleted products."""
+    global TEXT_PRODUCT_INDEX, TEXT_PRODUCT_IDS, TEXT_PRODUCT_BUILDING
+    if not (clip and clip_model and torch and faiss):
+        TEXT_PRODUCT_BUILDING = False
+        return None, None
+
+    try:
+        rows = list(
+            models.ProductDetail.objects.filter(status="Active", is_deleted=False)
+            .select_related("category", "subcategory")
+            .values_list(
+                "id",
+                "product_name",
+                "product_name_french",
+                "category__category",
+                "subcategory__subcategory",
+            )
+        )
+        if not rows:
+            return None, None
+
+        texts = []
+        pids = []
+        for pid, name_en, name_fr, cat, subcat in rows:
+            parts = [p.strip() for p in (name_en, name_fr, cat, subcat) if p and str(p).strip()]
+            if not parts:
+                continue
+            texts.append(" | ".join(parts)[:250])
+            pids.append(pid)
+
+        if not texts:
+            return None, None
+
+        all_vecs = []
+        batch_size = 256
+        with torch.no_grad():
+            for start in range(0, len(texts), batch_size):
+                batch_texts = texts[start:start + batch_size]
+                tokens = clip.tokenize(batch_texts, truncate=True).to(device)
+                feats = clip_model.encode_text(tokens)
+                feats = feats / feats.norm(dim=-1, keepdim=True)
+                all_vecs.append(feats.cpu().numpy().astype(np.float32))
+
+        vectors_np = np.vstack(all_vecs)
+        faiss.normalize_L2(vectors_np)
+        new_index = faiss.IndexFlatIP(vectors_np.shape[1])
+        new_index.add(vectors_np)
+
+        with TEXT_PRODUCT_LOCK:
+            TEXT_PRODUCT_INDEX = new_index
+            TEXT_PRODUCT_IDS = np.array(pids)
+
+        return TEXT_PRODUCT_INDEX, TEXT_PRODUCT_IDS
+    finally:
+        TEXT_PRODUCT_BUILDING = False
+
+
+def get_product_text_index():
+    """Return cached CLIP text index, warming it up in a background thread so requests never block."""
+    global TEXT_PRODUCT_BUILDING
+    if TEXT_PRODUCT_INDEX is None and not TEXT_PRODUCT_BUILDING:
+        with TEXT_PRODUCT_LOCK:
+            if TEXT_PRODUCT_INDEX is None and not TEXT_PRODUCT_BUILDING:
+                TEXT_PRODUCT_BUILDING = True
+                threading.Thread(target=_build_product_text_index, daemon=True).start()
+    return TEXT_PRODUCT_INDEX, TEXT_PRODUCT_IDS
+
+
+def ai_semantic_search_ids(query_text, top_k=30, min_text_score=0.62, min_image_score=0.23):
+    """
+    Multimodal AI product search using CLIP + FAISS:
+      1. Encodes query_text into 512-d CLIP space.
+      2. Searches CLIP text index (product names + categories + subcategories in EN/FR).
+      3. Searches existing CLIP image FAISS index (product photos).
+      4. Returns ranked list of unique product IDs.
+    """
+    if not (clip and clip_model and torch and faiss):
+        return []
+    q = str(query_text or "").strip()
+    if not q:
+        return []
+
+    try:
+        with torch.no_grad():
+            tokens = clip.tokenize([q], truncate=True).to(device)
+            q_feat = clip_model.encode_text(tokens)
+            q_feat = q_feat / q_feat.norm(dim=-1, keepdim=True)
+            q_vec = q_feat.cpu().numpy().astype(np.float32)
+    except Exception:
+        return []
+
+    scores_by_pid = {}
+
+    # 1. Semantic text-to-text search
+    text_idx, text_ids = get_product_text_index()
+    if text_idx is not None and text_ids is not None and len(text_ids) > 0:
+        k = min(top_k * 2, len(text_ids))
+        dists, idxs = text_idx.search(q_vec, k)
+        for score, idx in zip(dists[0], idxs[0]):
+            if idx < 0 or score < min_text_score:
+                continue
+            pid = int(text_ids[idx])
+            scores_by_pid[pid] = max(scores_by_pid.get(pid, 0.0), float(score))
+
+    # 2. Multimodal text-to-image search (reuses existing product image vectors)
+    img_idx, img_ids = get_faiss_index()
+    if img_idx is not None and img_ids is not None and len(img_ids) > 0:
+        k = min(top_k * 3, len(img_ids))
+        dists, idxs = img_idx.search(q_vec, k)
+        for score, idx in zip(dists[0], idxs[0]):
+            if idx < 0 or score < min_image_score:
+                continue
+            pid = int(img_ids[idx])
+            # Scale image similarity (typically 0.22-0.35) to blend cleanly with text similarity
+            boosted = float(score) * 2.5
+            scores_by_pid[pid] = max(scores_by_pid.get(pid, 0.0), boosted)
+
+    ranked = sorted(scores_by_pid.items(), key=lambda x: x[1], reverse=True)
+    return [pid for pid, _ in ranked[:top_k]]
