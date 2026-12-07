@@ -37,6 +37,12 @@ logger = logging.getLogger(__name__)
 from io import BytesIO
 from diabaApp.utils import track_user_activity, get_country_from_ip, resolve_customer_country
 from diabaApp.services.search_service import smart_product_search
+from diabaApp.services.pricing_service import (
+    get_active_price_tiers,
+    get_unit_price_for_quantity,
+    serialize_price_tiers,
+    validate_and_save_price_tiers,
+)
 
 from django.contrib.postgres.search import TrigramSimilarity
 from diabaApp.auth_helper import admin_token_required
@@ -994,6 +1000,160 @@ def product_model_variant_update(request):
             return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
 
 
+def _attach_price_tiers_to_models(product_id, list_model, country_name='Egypt'):
+    """Batch-load ProductPriceTier rows for a product and attach them to product & variants."""
+    all_tiers = list(
+        models.ProductPriceTier.objects.filter(
+            product_id=product_id,
+            status='Active',
+            is_deleted=False,
+        ).order_by('min_quantity', 'id')
+    )
+    by_variant = defaultdict(list)
+    for t in all_tiers:
+        by_variant[t.variant_id].append(t)
+
+    product_tiers = serialize_price_tiers(by_variant.get(None, []), country_name=country_name)
+    for m_dict in list_model:
+        for v_dict in m_dict.get('variants', []):
+            vid = v_dict.get('id')
+            v_dict['price_tiers'] = serialize_price_tiers(by_variant.get(vid, []), country_name=country_name)
+    return product_tiers, list_model
+
+
+def _parse_json_or_params(request):
+    data = {}
+    if request.method == "POST" and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                data.update(parsed)
+        except Exception:
+            pass
+    for k, v in request.GET.items():
+        data.setdefault(k, v)
+    return data
+
+
+@csrf_exempt
+def product_price_tier_save(request):
+    """
+    Create or replace quantity-wise price tiers for a product (or specific variant).
+    Endpoint: /api/product_price_tier_save/
+    Body: {product_id, variant_id (optional), price_tiers: [{min_quantity, max_quantity, price}], replace: true}
+    """
+    if request.method != "POST":
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_json_or_params(request)
+    product_id = data.get('product_id') or data.get('product')
+    variant_id = data.get('variant_id') or data.get('variant')
+    tiers_data = data.get('price_tiers')
+    replace = data.get('replace', True)
+
+    if product_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'product_id is required'}), content_type='application/json', status=400)
+
+    product = models.ProductDetail.objects.filter(id=product_id, is_deleted=False).first()
+    if not product:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Product not found'}), content_type='application/json', status=404)
+
+    variant = None
+    if variant_id not in [None, '', 'null']:
+        variant = models.ProductModelVariant.objects.filter(id=variant_id, product=product, is_deleted=False).first()
+        if not variant:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Variant not found for this product'}), content_type='application/json', status=404)
+
+    saved, err = validate_and_save_price_tiers(product, tiers_data, variant=variant, replace=bool(replace))
+    if err:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': err}), content_type='application/json', status=400)
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Price tiers saved successfully',
+            'data': serialize_price_tiers(saved, country_name='Egypt'),
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def product_price_tier_list(request):
+    """
+    List active quantity-wise price tiers for a product (and optional variant), converted to user currency.
+    Endpoint: /api/product_price_tier_list/
+    """
+    if request.method not in ["GET", "POST"]:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_json_or_params(request)
+    product_id = data.get('product_id') or data.get('product')
+    variant_id = data.get('variant_id') or data.get('variant')
+    if product_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'product_id is required'}), content_type='application/json', status=400)
+
+    country = resolve_customer_country(
+        currency_code=data.get('currencyCode') or data.get('currency'),
+        country_calling_code=data.get('countryCallingCode'),
+        country=data.get('countryName'),
+        ip_address=data.get('ip_address') or request.META.get('REMOTE_ADDR'),
+        default_country='Egypt',
+    )
+
+    vid = variant_id if variant_id not in [None, '', 'null'] else None
+    tiers = get_active_price_tiers(product_id, variant_id=vid)
+    serialized = serialize_price_tiers(tiers, country_name=country)
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'data': serialized,
+            'country': country,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def product_price_tier_delete(request):
+    """
+    Soft-delete a specific price tier by id, or all tiers for (product_id, variant_id).
+    Endpoint: /api/product_price_tier_delete/
+    """
+    if request.method != "POST":
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_json_or_params(request)
+    tier_id = data.get('id') or data.get('tier_id')
+    product_id = data.get('product_id') or data.get('product')
+    variant_id = data.get('variant_id') or data.get('variant')
+
+    if tier_id not in [None, '', 'null']:
+        updated = models.ProductPriceTier.objects.filter(id=tier_id, is_deleted=False).update(
+            is_deleted=True, status='Inactive'
+        )
+        if not updated:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Price tier not found'}), content_type='application/json', status=404)
+    elif product_id not in [None, '', 'null']:
+        qs = models.ProductPriceTier.objects.filter(product_id=product_id, is_deleted=False)
+        if variant_id not in [None, '', 'null']:
+            qs = qs.filter(variant_id=variant_id)
+        else:
+            qs = qs.filter(variant__isnull=True)
+        qs.update(is_deleted=True, status='Inactive')
+    else:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'id or product_id is required'}), content_type='application/json', status=400)
+
+    return HttpResponse(
+        JSONRenderer().render({'status': True, 'message': 'Price tier deleted successfully'}),
+        content_type='application/json',
+        status=200,
+    )
+
+
 @csrf_exempt
 def product_model_status_update(request):
     json_data = request.body
@@ -1092,10 +1252,13 @@ def product_detail_admin(request):
                 list_model.append(model_serializer)
             
             data.update({'image':image_serializer, 'other_data':other_serializer})
+            product_tiers, list_model = _attach_price_tiers_to_models(id, list_model, country_name='Egypt')
+            data['price_tiers'] = product_tiers
 
         res={
             'data':data,
-            'models':list_model
+            'models':list_model,
+            'price_tiers': product_tiers if product_check == 1 else [],
         }
         return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status=200)
 
@@ -1143,10 +1306,13 @@ def product_detail_vendor(request):
                 list_model.append(model_serializer)
             
             data.update({'image':image_serializer, 'other_data':other_serializer})
+            product_tiers, list_model = _attach_price_tiers_to_models(id, list_model, country_name='Egypt')
+            data['price_tiers'] = product_tiers
 
         res={
             'data':data,
-            'models':list_model
+            'models':list_model,
+            'price_tiers': product_tiers if product_check == 1 else [],
         }
         return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status=200)
 
@@ -1409,9 +1575,13 @@ def product_detail_app(request):
             ip_address=request.META.get('REMOTE_ADDR')
         )
 
+        product_tiers, list_model = _attach_price_tiers_to_models(product.id, list_model, country_name=country)
+        data['price_tiers'] = product_tiers
+
         res = {
             'data': data,
             'models': list_model,
+            'price_tiers': product_tiers,
             'list_related_product': list_related_product,
             'express_en': express_en,
             'express_fr': express_fr,
@@ -1442,6 +1612,160 @@ def product_detail_app(request):
             res['total_quantity'] = total_quantity
 
         return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
+
+
+def _attach_price_tiers_to_models(product_id, list_model, country_name='Egypt'):
+    """Batch-load ProductPriceTier rows for a product and attach them to product & variants."""
+    all_tiers = list(
+        models.ProductPriceTier.objects.filter(
+            product_id=product_id,
+            status='Active',
+            is_deleted=False,
+        ).order_by('min_quantity', 'id')
+    )
+    by_variant = defaultdict(list)
+    for t in all_tiers:
+        by_variant[t.variant_id].append(t)
+
+    product_tiers = serialize_price_tiers(by_variant.get(None, []), country_name=country_name)
+    for m_dict in list_model:
+        for v_dict in m_dict.get('variants', []):
+            vid = v_dict.get('id')
+            v_dict['price_tiers'] = serialize_price_tiers(by_variant.get(vid, []), country_name=country_name)
+    return product_tiers, list_model
+
+
+def _parse_json_or_params(request):
+    data = {}
+    if request.method == "POST" and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                data.update(parsed)
+        except Exception:
+            pass
+    for k, v in request.GET.items():
+        data.setdefault(k, v)
+    return data
+
+
+@csrf_exempt
+def product_price_tier_save(request):
+    """
+    Create or replace quantity-wise price tiers for a product (or specific variant).
+    Endpoint: /api/product_price_tier_save/
+    Body: {product_id, variant_id (optional), price_tiers: [{min_quantity, max_quantity, price}], replace: true}
+    """
+    if request.method != "POST":
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_json_or_params(request)
+    product_id = data.get('product_id') or data.get('product')
+    variant_id = data.get('variant_id') or data.get('variant')
+    tiers_data = data.get('price_tiers')
+    replace = data.get('replace', True)
+
+    if product_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'product_id is required'}), content_type='application/json', status=400)
+
+    product = models.ProductDetail.objects.filter(id=product_id, is_deleted=False).first()
+    if not product:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Product not found'}), content_type='application/json', status=404)
+
+    variant = None
+    if variant_id not in [None, '', 'null']:
+        variant = models.ProductModelVariant.objects.filter(id=variant_id, product=product, is_deleted=False).first()
+        if not variant:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Variant not found for this product'}), content_type='application/json', status=404)
+
+    saved, err = validate_and_save_price_tiers(product, tiers_data, variant=variant, replace=bool(replace))
+    if err:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': err}), content_type='application/json', status=400)
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Price tiers saved successfully',
+            'data': serialize_price_tiers(saved, country_name='Egypt'),
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def product_price_tier_list(request):
+    """
+    List active quantity-wise price tiers for a product (and optional variant), converted to user currency.
+    Endpoint: /api/product_price_tier_list/
+    """
+    if request.method not in ["GET", "POST"]:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_json_or_params(request)
+    product_id = data.get('product_id') or data.get('product')
+    variant_id = data.get('variant_id') or data.get('variant')
+    if product_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'product_id is required'}), content_type='application/json', status=400)
+
+    country = resolve_customer_country(
+        currency_code=data.get('currencyCode') or data.get('currency'),
+        country_calling_code=data.get('countryCallingCode'),
+        country=data.get('countryName'),
+        ip_address=data.get('ip_address') or request.META.get('REMOTE_ADDR'),
+        default_country='Egypt',
+    )
+
+    vid = variant_id if variant_id not in [None, '', 'null'] else None
+    tiers = get_active_price_tiers(product_id, variant_id=vid)
+    serialized = serialize_price_tiers(tiers, country_name=country)
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'data': serialized,
+            'country': country,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def product_price_tier_delete(request):
+    """
+    Soft-delete a specific price tier by id, or all tiers for (product_id, variant_id).
+    Endpoint: /api/product_price_tier_delete/
+    """
+    if request.method != "POST":
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_json_or_params(request)
+    tier_id = data.get('id') or data.get('tier_id')
+    product_id = data.get('product_id') or data.get('product')
+    variant_id = data.get('variant_id') or data.get('variant')
+
+    if tier_id not in [None, '', 'null']:
+        updated = models.ProductPriceTier.objects.filter(id=tier_id, is_deleted=False).update(
+            is_deleted=True, status='Inactive'
+        )
+        if not updated:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Price tier not found'}), content_type='application/json', status=404)
+    elif product_id not in [None, '', 'null']:
+        qs = models.ProductPriceTier.objects.filter(product_id=product_id, is_deleted=False)
+        if variant_id not in [None, '', 'null']:
+            qs = qs.filter(variant_id=variant_id)
+        else:
+            qs = qs.filter(variant__isnull=True)
+        qs.update(is_deleted=True, status='Inactive')
+    else:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'id or product_id is required'}), content_type='application/json', status=400)
+
+    return HttpResponse(
+        JSONRenderer().render({'status': True, 'message': 'Price tier deleted successfully'}),
+        content_type='application/json',
+        status=200,
+    )
 
 
 @csrf_exempt
@@ -5509,6 +5833,160 @@ def all_product_model_variant_list_admin(request):
         return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
 
 
+def _attach_price_tiers_to_models(product_id, list_model, country_name='Egypt'):
+    """Batch-load ProductPriceTier rows for a product and attach them to product & variants."""
+    all_tiers = list(
+        models.ProductPriceTier.objects.filter(
+            product_id=product_id,
+            status='Active',
+            is_deleted=False,
+        ).order_by('min_quantity', 'id')
+    )
+    by_variant = defaultdict(list)
+    for t in all_tiers:
+        by_variant[t.variant_id].append(t)
+
+    product_tiers = serialize_price_tiers(by_variant.get(None, []), country_name=country_name)
+    for m_dict in list_model:
+        for v_dict in m_dict.get('variants', []):
+            vid = v_dict.get('id')
+            v_dict['price_tiers'] = serialize_price_tiers(by_variant.get(vid, []), country_name=country_name)
+    return product_tiers, list_model
+
+
+def _parse_json_or_params(request):
+    data = {}
+    if request.method == "POST" and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                data.update(parsed)
+        except Exception:
+            pass
+    for k, v in request.GET.items():
+        data.setdefault(k, v)
+    return data
+
+
+@csrf_exempt
+def product_price_tier_save(request):
+    """
+    Create or replace quantity-wise price tiers for a product (or specific variant).
+    Endpoint: /api/product_price_tier_save/
+    Body: {product_id, variant_id (optional), price_tiers: [{min_quantity, max_quantity, price}], replace: true}
+    """
+    if request.method != "POST":
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_json_or_params(request)
+    product_id = data.get('product_id') or data.get('product')
+    variant_id = data.get('variant_id') or data.get('variant')
+    tiers_data = data.get('price_tiers')
+    replace = data.get('replace', True)
+
+    if product_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'product_id is required'}), content_type='application/json', status=400)
+
+    product = models.ProductDetail.objects.filter(id=product_id, is_deleted=False).first()
+    if not product:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Product not found'}), content_type='application/json', status=404)
+
+    variant = None
+    if variant_id not in [None, '', 'null']:
+        variant = models.ProductModelVariant.objects.filter(id=variant_id, product=product, is_deleted=False).first()
+        if not variant:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Variant not found for this product'}), content_type='application/json', status=404)
+
+    saved, err = validate_and_save_price_tiers(product, tiers_data, variant=variant, replace=bool(replace))
+    if err:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': err}), content_type='application/json', status=400)
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Price tiers saved successfully',
+            'data': serialize_price_tiers(saved, country_name='Egypt'),
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def product_price_tier_list(request):
+    """
+    List active quantity-wise price tiers for a product (and optional variant), converted to user currency.
+    Endpoint: /api/product_price_tier_list/
+    """
+    if request.method not in ["GET", "POST"]:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_json_or_params(request)
+    product_id = data.get('product_id') or data.get('product')
+    variant_id = data.get('variant_id') or data.get('variant')
+    if product_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'product_id is required'}), content_type='application/json', status=400)
+
+    country = resolve_customer_country(
+        currency_code=data.get('currencyCode') or data.get('currency'),
+        country_calling_code=data.get('countryCallingCode'),
+        country=data.get('countryName'),
+        ip_address=data.get('ip_address') or request.META.get('REMOTE_ADDR'),
+        default_country='Egypt',
+    )
+
+    vid = variant_id if variant_id not in [None, '', 'null'] else None
+    tiers = get_active_price_tiers(product_id, variant_id=vid)
+    serialized = serialize_price_tiers(tiers, country_name=country)
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'data': serialized,
+            'country': country,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def product_price_tier_delete(request):
+    """
+    Soft-delete a specific price tier by id, or all tiers for (product_id, variant_id).
+    Endpoint: /api/product_price_tier_delete/
+    """
+    if request.method != "POST":
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_json_or_params(request)
+    tier_id = data.get('id') or data.get('tier_id')
+    product_id = data.get('product_id') or data.get('product')
+    variant_id = data.get('variant_id') or data.get('variant')
+
+    if tier_id not in [None, '', 'null']:
+        updated = models.ProductPriceTier.objects.filter(id=tier_id, is_deleted=False).update(
+            is_deleted=True, status='Inactive'
+        )
+        if not updated:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Price tier not found'}), content_type='application/json', status=404)
+    elif product_id not in [None, '', 'null']:
+        qs = models.ProductPriceTier.objects.filter(product_id=product_id, is_deleted=False)
+        if variant_id not in [None, '', 'null']:
+            qs = qs.filter(variant_id=variant_id)
+        else:
+            qs = qs.filter(variant__isnull=True)
+        qs.update(is_deleted=True, status='Inactive')
+    else:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'id or product_id is required'}), content_type='application/json', status=400)
+
+    return HttpResponse(
+        JSONRenderer().render({'status': True, 'message': 'Price tier deleted successfully'}),
+        content_type='application/json',
+        status=200,
+    )
+
+
 
 @csrf_exempt
 def get_product_data_update(request):
@@ -5778,6 +6256,160 @@ def web_product_list(request):
     return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
 
 
+def _attach_price_tiers_to_models(product_id, list_model, country_name='Egypt'):
+    """Batch-load ProductPriceTier rows for a product and attach them to product & variants."""
+    all_tiers = list(
+        models.ProductPriceTier.objects.filter(
+            product_id=product_id,
+            status='Active',
+            is_deleted=False,
+        ).order_by('min_quantity', 'id')
+    )
+    by_variant = defaultdict(list)
+    for t in all_tiers:
+        by_variant[t.variant_id].append(t)
+
+    product_tiers = serialize_price_tiers(by_variant.get(None, []), country_name=country_name)
+    for m_dict in list_model:
+        for v_dict in m_dict.get('variants', []):
+            vid = v_dict.get('id')
+            v_dict['price_tiers'] = serialize_price_tiers(by_variant.get(vid, []), country_name=country_name)
+    return product_tiers, list_model
+
+
+def _parse_json_or_params(request):
+    data = {}
+    if request.method == "POST" and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                data.update(parsed)
+        except Exception:
+            pass
+    for k, v in request.GET.items():
+        data.setdefault(k, v)
+    return data
+
+
+@csrf_exempt
+def product_price_tier_save(request):
+    """
+    Create or replace quantity-wise price tiers for a product (or specific variant).
+    Endpoint: /api/product_price_tier_save/
+    Body: {product_id, variant_id (optional), price_tiers: [{min_quantity, max_quantity, price}], replace: true}
+    """
+    if request.method != "POST":
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_json_or_params(request)
+    product_id = data.get('product_id') or data.get('product')
+    variant_id = data.get('variant_id') or data.get('variant')
+    tiers_data = data.get('price_tiers')
+    replace = data.get('replace', True)
+
+    if product_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'product_id is required'}), content_type='application/json', status=400)
+
+    product = models.ProductDetail.objects.filter(id=product_id, is_deleted=False).first()
+    if not product:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Product not found'}), content_type='application/json', status=404)
+
+    variant = None
+    if variant_id not in [None, '', 'null']:
+        variant = models.ProductModelVariant.objects.filter(id=variant_id, product=product, is_deleted=False).first()
+        if not variant:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Variant not found for this product'}), content_type='application/json', status=404)
+
+    saved, err = validate_and_save_price_tiers(product, tiers_data, variant=variant, replace=bool(replace))
+    if err:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': err}), content_type='application/json', status=400)
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Price tiers saved successfully',
+            'data': serialize_price_tiers(saved, country_name='Egypt'),
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def product_price_tier_list(request):
+    """
+    List active quantity-wise price tiers for a product (and optional variant), converted to user currency.
+    Endpoint: /api/product_price_tier_list/
+    """
+    if request.method not in ["GET", "POST"]:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_json_or_params(request)
+    product_id = data.get('product_id') or data.get('product')
+    variant_id = data.get('variant_id') or data.get('variant')
+    if product_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'product_id is required'}), content_type='application/json', status=400)
+
+    country = resolve_customer_country(
+        currency_code=data.get('currencyCode') or data.get('currency'),
+        country_calling_code=data.get('countryCallingCode'),
+        country=data.get('countryName'),
+        ip_address=data.get('ip_address') or request.META.get('REMOTE_ADDR'),
+        default_country='Egypt',
+    )
+
+    vid = variant_id if variant_id not in [None, '', 'null'] else None
+    tiers = get_active_price_tiers(product_id, variant_id=vid)
+    serialized = serialize_price_tiers(tiers, country_name=country)
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'data': serialized,
+            'country': country,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def product_price_tier_delete(request):
+    """
+    Soft-delete a specific price tier by id, or all tiers for (product_id, variant_id).
+    Endpoint: /api/product_price_tier_delete/
+    """
+    if request.method != "POST":
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_json_or_params(request)
+    tier_id = data.get('id') or data.get('tier_id')
+    product_id = data.get('product_id') or data.get('product')
+    variant_id = data.get('variant_id') or data.get('variant')
+
+    if tier_id not in [None, '', 'null']:
+        updated = models.ProductPriceTier.objects.filter(id=tier_id, is_deleted=False).update(
+            is_deleted=True, status='Inactive'
+        )
+        if not updated:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Price tier not found'}), content_type='application/json', status=404)
+    elif product_id not in [None, '', 'null']:
+        qs = models.ProductPriceTier.objects.filter(product_id=product_id, is_deleted=False)
+        if variant_id not in [None, '', 'null']:
+            qs = qs.filter(variant_id=variant_id)
+        else:
+            qs = qs.filter(variant__isnull=True)
+        qs.update(is_deleted=True, status='Inactive')
+    else:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'id or product_id is required'}), content_type='application/json', status=400)
+
+    return HttpResponse(
+        JSONRenderer().render({'status': True, 'message': 'Price tier deleted successfully'}),
+        content_type='application/json',
+        status=200,
+    )
+
+
 @csrf_exempt
 def web_product_detail(request):
     """
@@ -6044,11 +6676,15 @@ def web_product_detail(request):
         ip_address=ip_address,
     )
 
+    product_tiers, list_model = _attach_price_tiers_to_models(product.id, list_model, country_name=country)
+    data['price_tiers'] = product_tiers
+
     res = {
         'status': True,
         'is_authenticated': bool(auth_customer),
         'data': data,
         'models': list_model,
+        'price_tiers': product_tiers,
         'list_related_product': list_related_product,
         'recently_viewed_products': recently_viewed_products,
         'wishlist_flag': wishlist_flag,
@@ -6077,3 +6713,157 @@ def web_product_detail(request):
         'important_note': note_serialser,
     }
     return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
+
+
+def _attach_price_tiers_to_models(product_id, list_model, country_name='Egypt'):
+    """Batch-load ProductPriceTier rows for a product and attach them to product & variants."""
+    all_tiers = list(
+        models.ProductPriceTier.objects.filter(
+            product_id=product_id,
+            status='Active',
+            is_deleted=False,
+        ).order_by('min_quantity', 'id')
+    )
+    by_variant = defaultdict(list)
+    for t in all_tiers:
+        by_variant[t.variant_id].append(t)
+
+    product_tiers = serialize_price_tiers(by_variant.get(None, []), country_name=country_name)
+    for m_dict in list_model:
+        for v_dict in m_dict.get('variants', []):
+            vid = v_dict.get('id')
+            v_dict['price_tiers'] = serialize_price_tiers(by_variant.get(vid, []), country_name=country_name)
+    return product_tiers, list_model
+
+
+def _parse_json_or_params(request):
+    data = {}
+    if request.method == "POST" and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                data.update(parsed)
+        except Exception:
+            pass
+    for k, v in request.GET.items():
+        data.setdefault(k, v)
+    return data
+
+
+@csrf_exempt
+def product_price_tier_save(request):
+    """
+    Create or replace quantity-wise price tiers for a product (or specific variant).
+    Endpoint: /api/product_price_tier_save/
+    Body: {product_id, variant_id (optional), price_tiers: [{min_quantity, max_quantity, price}], replace: true}
+    """
+    if request.method != "POST":
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_json_or_params(request)
+    product_id = data.get('product_id') or data.get('product')
+    variant_id = data.get('variant_id') or data.get('variant')
+    tiers_data = data.get('price_tiers')
+    replace = data.get('replace', True)
+
+    if product_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'product_id is required'}), content_type='application/json', status=400)
+
+    product = models.ProductDetail.objects.filter(id=product_id, is_deleted=False).first()
+    if not product:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Product not found'}), content_type='application/json', status=404)
+
+    variant = None
+    if variant_id not in [None, '', 'null']:
+        variant = models.ProductModelVariant.objects.filter(id=variant_id, product=product, is_deleted=False).first()
+        if not variant:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Variant not found for this product'}), content_type='application/json', status=404)
+
+    saved, err = validate_and_save_price_tiers(product, tiers_data, variant=variant, replace=bool(replace))
+    if err:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': err}), content_type='application/json', status=400)
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Price tiers saved successfully',
+            'data': serialize_price_tiers(saved, country_name='Egypt'),
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def product_price_tier_list(request):
+    """
+    List active quantity-wise price tiers for a product (and optional variant), converted to user currency.
+    Endpoint: /api/product_price_tier_list/
+    """
+    if request.method not in ["GET", "POST"]:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_json_or_params(request)
+    product_id = data.get('product_id') or data.get('product')
+    variant_id = data.get('variant_id') or data.get('variant')
+    if product_id in [None, '', 'null']:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'product_id is required'}), content_type='application/json', status=400)
+
+    country = resolve_customer_country(
+        currency_code=data.get('currencyCode') or data.get('currency'),
+        country_calling_code=data.get('countryCallingCode'),
+        country=data.get('countryName'),
+        ip_address=data.get('ip_address') or request.META.get('REMOTE_ADDR'),
+        default_country='Egypt',
+    )
+
+    vid = variant_id if variant_id not in [None, '', 'null'] else None
+    tiers = get_active_price_tiers(product_id, variant_id=vid)
+    serialized = serialize_price_tiers(tiers, country_name=country)
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'data': serialized,
+            'country': country,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def product_price_tier_delete(request):
+    """
+    Soft-delete a specific price tier by id, or all tiers for (product_id, variant_id).
+    Endpoint: /api/product_price_tier_delete/
+    """
+    if request.method != "POST":
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    data = _parse_json_or_params(request)
+    tier_id = data.get('id') or data.get('tier_id')
+    product_id = data.get('product_id') or data.get('product')
+    variant_id = data.get('variant_id') or data.get('variant')
+
+    if tier_id not in [None, '', 'null']:
+        updated = models.ProductPriceTier.objects.filter(id=tier_id, is_deleted=False).update(
+            is_deleted=True, status='Inactive'
+        )
+        if not updated:
+            return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Price tier not found'}), content_type='application/json', status=404)
+    elif product_id not in [None, '', 'null']:
+        qs = models.ProductPriceTier.objects.filter(product_id=product_id, is_deleted=False)
+        if variant_id not in [None, '', 'null']:
+            qs = qs.filter(variant_id=variant_id)
+        else:
+            qs = qs.filter(variant__isnull=True)
+        qs.update(is_deleted=True, status='Inactive')
+    else:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'id or product_id is required'}), content_type='application/json', status=400)
+
+    return HttpResponse(
+        JSONRenderer().render({'status': True, 'message': 'Price tier deleted successfully'}),
+        content_type='application/json',
+        status=200,
+    )

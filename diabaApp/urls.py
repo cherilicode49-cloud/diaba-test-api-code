@@ -669,6 +669,9 @@ urlpatterns = [
     path('api/admin/export_customer_list/', export_customer_list, name='admin_export_customer_list'),
     path('api/admin/export_vendor_list/', export_vendor_list, name='admin_export_vendor_list'),
     path('api/admin/export_product_inquiry_list/', export_product_inquiry_list, name='admin_export_product_inquiry_list'),
+    path('api/product_price_tier_save/', product_price_tier_save, name='product_price_tier_save'),
+    path('api/product_price_tier_list/', product_price_tier_list, name='product_price_tier_list'),
+    path('api/product_price_tier_delete/', product_price_tier_delete, name='product_price_tier_delete'),
 
 ]+static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
 

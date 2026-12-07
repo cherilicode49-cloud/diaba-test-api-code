@@ -19,10 +19,33 @@ import numpy as np
 
 import  requests
 from diabaApp.serializer import CustomerDetailSerializer, CustomerAddressDetailSerializer, OrderDetailDataSerializer, \
-    ProductOrderDetailSerializer, CartDetailSerializer, WishlistDetailSerializer
+    ProductOrderDetailSerializer, CartDetailSerializer, WishlistDetailSerializer, format_product_price
 from diabaApp.utils import track_user_activity, resolve_customer_country
 from diabaApp.apis.wallet_views import compute_customer_locked_balances, get_all_currency_rates
 from diabaApp.auth_helper import admin_token_required
+from diabaApp.services.pricing_service import get_unit_price_for_quantity
+
+
+def _apply_cart_tier_price(cart_item_dict, cart_item, country_name):
+    """Override cart item display unit price if a quantity tier matches, and attach applied_tier metadata."""
+    if not cart_item or not cart_item.product_id:
+        return
+    unit_usd, matched_tier = get_unit_price_for_quantity(
+        cart_item.product, cart_item.quantity, variant=cart_item.variant
+    )
+    if matched_tier is not None:
+        converted_price = format_product_price(unit_usd, country_name=country_name, as_raw_number=True)
+        cart_item_dict['price'] = converted_price
+        cart_item_dict['unit_price_usd'] = float(unit_usd)
+        cart_item_dict['applied_tier'] = {
+            'id': matched_tier.id,
+            'min_quantity': matched_tier.min_quantity,
+            'max_quantity': matched_tier.max_quantity,
+            'price': float(matched_tier.price),
+            'display_price': converted_price,
+        }
+    else:
+        cart_item_dict['applied_tier'] = None
 
 
 @csrf_exempt
@@ -545,6 +568,7 @@ def customer_wishlist_cart_list(request):
 
                         # print("herere0-0-00-302-30--->",product)
                         per_product_cart_serializer = CartDetailSerializer(product,context = {'country':country}).data
+                        _apply_cart_tier_price(per_product_cart_serializer, product, country)
                         quantity=product.quantity
                         product_total = float(quantity) * float(per_product_cart_serializer.get('price'))
                         per_product_cart_serializer['product_total'] = round(float(product_total), 2) if is_usd_cart else round(float(product_total))
@@ -587,9 +611,10 @@ def customer_wishlist_cart_list(request):
                     product = models.CartDetail.objects.get(id = product.id)
 
                     per_product_cart_serializer = CartDetailSerializer(product,context = {'country':country}).data
+                    _apply_cart_tier_price(per_product_cart_serializer, product, country)
 
                     # print("per_product_cart_serializer-=-=---->",per_product_cart_serializer)
-                    total_price += float(product.variant.price)
+                    total_price += float(per_product_cart_serializer.get('price') or 0)
                     # print(product.shipping_via, 'product.shipping_via')
                     if product.shipping_via == "By Air":
                         

@@ -34,6 +34,27 @@ from diabaApp.serializer import ProductOrderDetailOrderSerializer, OrderDetailSe
     ProductOrderDetailSerializer, ProductReviewSerializer, VendorOrderDetailSerializer, VendorOrderTrackingSerializer, \
     WarehouseDetailSerializer, VendorOrderDataSerializer, OrderTrackingSerializer, PromocodeDetailSerializer, OrderInquiryDataSerializer
 from diabaApp.utils import track_user_activity
+from diabaApp.services.pricing_service import get_unit_price_for_quantity
+
+
+def _resolve_order_line_tier_price(variant_data, quantity, fallback_price, currency_name):
+    """If variant/product has a matching active ProductPriceTier for quantity, return converted tier unit price."""
+    try:
+        product_obj = variant_data.model.product if (variant_data and variant_data.model) else None
+        if not product_obj:
+            return fallback_price
+        unit_usd, matched_tier = get_unit_price_for_quantity(product_obj, quantity, variant=variant_data)
+        if matched_tier is None:
+            return fallback_price
+        from diabaApp.serializer import format_product_price
+        country_name = 'Egypt'
+        if currency_name and str(currency_name).strip().upper() != 'USD':
+            c_obj = models.CountryWithCurrency.objects.filter(currency_code__iexact=str(currency_name).strip()).first()
+            if c_obj and c_obj.country_name:
+                country_name = c_obj.country_name
+        return float(format_product_price(unit_usd, country_name=country_name, as_raw_number=True))
+    except Exception:
+        return fallback_price
 from diabaApp.auth_helper import admin_token_required
 
 
@@ -451,6 +472,8 @@ def order_create(request):
             # print("variant_data.product---->",variant_data.product)
             # print("variant_data.product.id---->",variant_data.product.id)
             product_id = variant_data.model.product.id
+            price = _resolve_order_line_tier_price(variant_data, quantity, price, currency_name)
+            total_price = quantity * price
 
             create_order = models.ProductOrderDetail.objects.create(
                 order_id = order_id,
@@ -855,6 +878,8 @@ def order_create_wave_orange(request):
 
             variant_data = models.ProductModelVariant.objects.get(id = variant)
             product_id = variant_data.model.product.id
+            price = _resolve_order_line_tier_price(variant_data, quantity, price, currency_name)
+            total_price = quantity * price
 
             create_order = models.ProductOrderDetail.objects.create(
                 order_id = order_id,
@@ -1160,6 +1185,8 @@ def inquiry_order_create(request):
             
             variant_data = models.ProductModelVariant.objects.get(id = variant)
             product_id = variant_data.model.product.id
+            price = _resolve_order_line_tier_price(variant_data, quantity, price, currency_name)
+            total_price = quantity * price
 
             create_order = models.ProductOrderDetail.objects.create(
                 order_id = order_id,
