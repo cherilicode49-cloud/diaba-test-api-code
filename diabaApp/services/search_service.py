@@ -1,5 +1,6 @@
 import re
 import logging
+import unicodedata
 from django.db.models import Q, Case, When, IntegerField, Value
 from django.db.models.functions import Greatest
 from django.contrib.postgres.search import TrigramWordSimilarity
@@ -150,10 +151,31 @@ def expand_search_terms(search_text):
     return raw, direct_groups, broad_groups
 
 
+def _prune_redundant_terms(terms):
+    """
+    Remove terms whose accent-folded form is already covered by a shorter term in `terms`
+    (since `unaccent__icontains` is accent-insensitive and substring-matching).
+    """
+    folded = []
+    for t in terms:
+        ascii_t = unicodedata.normalize("NFKD", str(t)).encode("ascii", "ignore").decode("ascii").lower()
+        if ascii_t:
+            folded.append((ascii_t, t))
+    folded.sort(key=lambda x: (len(x[0]), x[0]))
+    kept_ascii = []
+    kept_raw = []
+    for ascii_t, raw_t in folded:
+        if any(k in ascii_t for k in kept_ascii):
+            continue
+        kept_ascii.append(ascii_t)
+        kept_raw.append(raw_t)
+    return kept_raw
+
+
 def _build_word_field_q(terms, include_description=False):
     """Matches any term in `terms` across structured product fields (and optionally description)."""
     q = Q()
-    for t in terms:
+    for t in _prune_redundant_terms(terms):
         field_q = (
             Q(product_name__unaccent__icontains=t)
             | Q(product_name_french__unaccent__icontains=t)
@@ -188,7 +210,7 @@ def _rank_and_order(queryset, raw, term_groups, default_rank=30):
         | Q(product_code__unaccent__icontains=raw)
         | Q(refpro__unaccent__icontains=raw)
     )
-    first_terms = term_groups[0]
+    first_terms = _prune_redundant_terms(term_groups[0])
     cat_tag_q = Q()
     for t in first_terms:
         cat_tag_q |= (
@@ -230,38 +252,44 @@ def smart_product_search(search_text, base_queryset=None, limit=None):
         result = qs.distinct().order_by("product_name")
         return result[:limit] if limit else result
 
+    def _pick(tier_qs):
+        if limit is not None:
+            rows = list(tier_qs[:limit])
+            return rows if rows else None
+        return tier_qs if tier_qs.exists() else None
+
     # 1. Direct terms on structured fields (no description noise, no loose synonym noise)
     direct_and_q = Q()
     for terms in direct_groups:
         direct_and_q &= _build_word_field_q(terms, include_description=False)
-    tier1_qs = _rank_and_order(qs.filter(direct_and_q), raw, direct_groups, default_rank=80)
-    if tier1_qs.exists():
-        return tier1_qs[:limit] if limit else tier1_qs
+    hit = _pick(_rank_and_order(qs.filter(direct_and_q), raw, direct_groups, default_rank=80))
+    if hit is not None:
+        return hit
 
     # 2. Broad synonyms on structured fields
     broad_and_q = Q()
     for terms in broad_groups:
         broad_and_q &= _build_word_field_q(terms, include_description=False)
-    tier2_qs = _rank_and_order(qs.filter(broad_and_q), raw, broad_groups, default_rank=50)
-    if tier2_qs.exists():
-        return tier2_qs[:limit] if limit else tier2_qs
+    hit = _pick(_rank_and_order(qs.filter(broad_and_q), raw, broad_groups, default_rank=50))
+    if hit is not None:
+        return hit
 
     # 3. Broad synonyms including description / description_french
     desc_and_q = Q()
     for terms in broad_groups:
         desc_and_q &= _build_word_field_q(terms, include_description=True)
-    tier3_qs = _rank_and_order(qs.filter(desc_and_q), raw, broad_groups, default_rank=30)
-    if tier3_qs.exists():
-        return tier3_qs[:limit] if limit else tier3_qs
+    hit = _pick(_rank_and_order(qs.filter(desc_and_q), raw, broad_groups, default_rank=30))
+    if hit is not None:
+        return hit
 
     # 4. If multi-word AND was too strict, try OR across words on structured fields
     if len(broad_groups) > 1:
         or_query = Q()
         for terms in broad_groups:
             or_query |= _build_word_field_q(terms, include_description=False)
-        or_qs = _rank_and_order(qs.filter(or_query), raw, broad_groups, default_rank=20)
-        if or_qs.exists():
-            return or_qs[:limit] if limit else or_qs
+        hit = _pick(_rank_and_order(qs.filter(or_query), raw, broad_groups, default_rank=20))
+        if hit is not None:
+            return hit
 
     # 3. Typo-tolerant fallback using TrigramWordSimilarity across names, categories, subcategories, tags
     fuzzy_query_str = re.sub(r"(.)\1+", r"\1", raw.lower())

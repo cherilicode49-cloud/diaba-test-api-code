@@ -1687,6 +1687,11 @@ def product_search_by_tag(request):
             .lower()
         )
 
+        cache_key = f"product_search_by_tag_v1:{country}:{country_name}:{search_clean}"
+        cached_payload = cache.get(cache_key)
+        if cached_payload is not None:
+            return HttpResponse(cached_payload, content_type='application/json', status=200)
+
         serializer_context = {
             'country': country_name
         }
@@ -1814,15 +1819,17 @@ def product_search_by_tag(request):
                 context={'country': country_name}
             ).data
 
+            payload_bytes = JSONRenderer().render({
+                'status': True,
+                'search_by': 'product_english',
+                'data': serializer,
+                'categories': cat_suggestions,
+                'subcategories': subcat_suggestions,
+                'products': products
+            })
+            cache.set(cache_key, payload_bytes, 60)
             return HttpResponse(
-                JSONRenderer().render({
-                    'status': True,
-                    'search_by': 'product_english',
-                    'data': serializer,
-                    'categories': cat_suggestions,
-                    'subcategories': subcat_suggestions,
-                    'products': products
-                }),
+                payload_bytes,
                 content_type='application/json',
                 status=200
             )
