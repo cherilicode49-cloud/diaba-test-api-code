@@ -53,6 +53,7 @@ urlpatterns = [
     path('api/web_verify_otp/', web_verify_otp, name='web_verify_otp'),
     path('api/web_token_refresh/', token_refresh_api, name='web_token_refresh'),
     path('api/web_profile/', web_profile, name='web_profile'),
+    path('api/web_logout/', web_logout, name='web_logout'),
 
 
     path('api/app_dyanmic_setting_update/',app_dyanmic_setting_update, name='app_dyanmic_setting_update'), #done

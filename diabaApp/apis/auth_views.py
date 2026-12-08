@@ -1162,3 +1162,29 @@ def web_profile(request):
 
     return _inner(request)
 
+
+@csrf_exempt
+def web_logout(request):
+    """
+    POST /api/web_logout/
+    Logs out the authenticated web customer (clears CustomerLogin record).
+    """
+    if request.method != "POST":
+        return JsonResponse({'status': False, 'message': 'POST method required'}, status=405)
+
+    from diabaApp.auth_helper import strict_customer_token_required
+
+    @strict_customer_token_required
+    def _inner(req):
+        models.CustomerLogin.objects.filter(customer=req.customer.id).delete()
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Logged out successfully.',
+            }),
+            content_type='application/json',
+            status=200,
+        )
+
+    return _inner(request)
+

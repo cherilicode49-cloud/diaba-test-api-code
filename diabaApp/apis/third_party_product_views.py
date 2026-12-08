@@ -917,42 +917,44 @@ def _safe_float_price(val):
         return None
     try:
         v = float(str(val).replace(",", "").strip())
-        return v if v > 0 else None
+        if v <= 0:
+            return None
+        # Ignore Yiwugo "Negotiable / No Price" sentinel placeholders (e.g. 999999, 9999999, 99999999)
+        if v >= 9999999 or (v >= 999999 and set(str(int(v))) == {"9"}):
+            return None
+        return v
     except (ValueError, TypeError):
         return None
 
 
 def _resolve_yiwugo_cny_price(detail_vo, detail_data, item, base):
     """
-    Resolve the product's unit price in CNY (yuan) and detect if Yiwugo's sellPrice/sku.price
-    is denominated in fen (1/100 CNY).
+    Resolve the product's unit price in CNY (yuan) and SKU price divisor.
+    In Yiwugo's Open Platform API:
+      - detail_data['unitprice'] is in CNY yuan (e.g. '1.80', '15.00').
+      - detail_vo['sellPrice'], detail_vo['maxPrice'], item['sell_price'], and sku['price']
+        are in fen (1/100 CNY, e.g. 150 = 1.50 CNY, 400 = 4.00 CNY, 10 = 0.10 CNY).
     Returns (raw_price_cny: float, sku_price_divisor: float).
     """
     unit_p = _safe_float_price(detail_data.get("unitprice"))
     detail_sell = _safe_float_price(detail_vo.get("sellPrice"))
+    detail_max = _safe_float_price(detail_vo.get("maxPrice"))
     item_sell = _safe_float_price(item.get("sell_price"))
     base_sell = _safe_float_price(base.get("sellPrice"))
 
-    # If both unitprice (CNY yuan) and sellPrice exist, detect 100x fen scaling
+    # SKU prices in productPropertySkuBoList are in fen (100 fen = 1 CNY)
+    sku_divisor = 100.0
+
     if unit_p is not None:
-        if detail_sell is not None and 80 <= (detail_sell / unit_p) <= 120:
-            return unit_p, 100.0
-        return unit_p, 1.0
+        return unit_p, sku_divisor
 
-    # No unitprice: check detail_sell (usually yuan, occasionally integer fen >= 1000 ending in 00)
-    if detail_sell is not None:
-        if detail_sell >= 1000 and float(detail_sell).is_integer() and int(detail_sell) % 100 == 0:
-            return round(detail_sell / 100.0, 2), 100.0
-        return detail_sell, 1.0
+    for fen_val in (detail_sell, item_sell, base_sell, detail_max):
+        if fen_val is not None:
+            if float(fen_val).is_integer():
+                return round(fen_val / 100.0, 2), sku_divisor
+            return fen_val, 1.0
 
-    # List endpoint (prslist) sellPrice is in fen (e.g. 500 = 5.00 CNY)
-    fallback_sell = item_sell if item_sell is not None else base_sell
-    if fallback_sell is not None:
-        if fallback_sell >= 100 and float(fallback_sell).is_integer():
-            return round(fallback_sell / 100.0, 2), 100.0
-        return fallback_sell, 1.0
-
-    return 0.0, 1.0
+    return 0.0, sku_divisor
 
 
 def _convert_cny_to_usd(amount, rate=YIWUGO_CNY_TO_USD_RATE):
@@ -1846,6 +1848,12 @@ def _extract_product_payload(item, detail_data=None):
         or ""
     )
     raw_price_cny, sku_price_divisor = _resolve_yiwugo_cny_price(detail_vo, detail_data, item, base)
+    raw_price_usd = _safe_float_price(
+        detail_vo.get("sellPrice_usd")
+        or detail_data.get("sellPrice_usd")
+        or item.get("sellPrice_usd")
+        or base.get("sellPrice_usd")
+    )
     min_order_qty = (
         detail_vo.get("startNumber")
         or detail_data.get("smallnum")
@@ -1899,6 +1907,7 @@ def _extract_product_payload(item, detail_data=None):
         "raw_title": raw_title,
         "goods_code": str(goods_code).strip(),
         "raw_price_cny": raw_price_cny,
+        "raw_price_usd": raw_price_usd,
         "sku_price_divisor": sku_price_divisor,
         "min_order_quantity": dims_and_qty["min_order_quantity"],
         "max_order_quantity": dims_and_qty["max_order_quantity"],
@@ -2000,7 +2009,11 @@ def _import_single_yuwi_go_product(
         sub_code = (subcategory_obj.subcategory if subcategory_obj and subcategory_obj.subcategory else "PRO")[:3].upper()
         product_code = f"{cat_code}_{sub_code}_{random.randint(1000, 9999)}"
 
-    price_usd = _convert_cny_to_usd(normalized["raw_price_cny"], cny_rate)
+    price_usd = (
+        round(float(normalized["raw_price_usd"]), 2)
+        if normalized.get("raw_price_usd") is not None
+        else _convert_cny_to_usd(normalized["raw_price_cny"], cny_rate)
+    )
 
     extend_list = normalized.get("extend_list") or []
     sku_list = normalized.get("sku_list") or []
@@ -2179,12 +2192,18 @@ def _import_single_yuwi_go_product(
                 sku_data_list = []
                 sku_price_divisor = float(normalized.get("sku_price_divisor") or 1.0)
                 for variant_name, sku in sku_pairs:
-                    raw_sku_p = _safe_float_price(sku.get("price"))
-                    if raw_sku_p is not None:
-                        sku_cny = round(raw_sku_p / sku_price_divisor, 2)
+                    sku_usd = _safe_float_price(sku.get("sellPrice_usd") or sku.get("price_usd"))
+                    if sku_usd is not None:
+                        variant_price_usd = round(sku_usd, 2)
                     else:
-                        sku_cny = normalized["raw_price_cny"]
-                    variant_price_usd = _convert_cny_to_usd(sku_cny, cny_rate)
+                        raw_sku_p = _safe_float_price(sku.get("price"))
+                        if raw_sku_p is not None:
+                            sku_cny = round(raw_sku_p / sku_price_divisor, 2)
+                            variant_price_usd = _convert_cny_to_usd(sku_cny, cny_rate)
+                        else:
+                            variant_price_usd = price_usd
+                    if variant_price_usd <= 0.0 and price_usd > 0.0:
+                        variant_price_usd = price_usd
                     variant_prices.append(variant_price_usd)
                     sku_pic = _normalize_yiwugo_image_url(sku.get("picture"))
                     variant_image = (str(sku_pic).strip() if sku_pic else primary_image_val)[:100]
@@ -2281,11 +2300,15 @@ def _import_single_yuwi_go_product(
                 except Exception as vpp_err:
                     logger.warning(f"VendorProductPrice create failed for product {product.id}: {vpp_err}")
 
-        if price_usd == 0.0 and variant_prices:
-            min_variant_price = min(variant_prices)
+        positive_variant_prices = [vp for vp in variant_prices if vp and vp > 0]
+        if price_usd == 0.0 and positive_variant_prices:
+            min_variant_price = min(positive_variant_prices)
             product.price = min_variant_price
             product.final_price = str(min_variant_price)[:50]
             product.save(update_fields=["price", "final_price"])
+        elif (product.price or 0.0) <= 0.0 and not product.is_inquiry:
+            product.is_inquiry = True
+            product.save(update_fields=["is_inquiry"])
 
     return product
 
@@ -2662,6 +2685,29 @@ def _process_yuwi_go_items(
                     "source_id": normalized["source_id"],
                     "product_name": product_name,
                     "reason": f"Product already exists (id={existing_product.id}, code={existing_product.product_code})",
+                }
+
+            # Skip products with 0.0 USD price (no product price and no positive SKU price)
+            has_pos_sku_price = any(
+                (
+                    _safe_float_price(s.get("sellPrice_usd") or s.get("price_usd")) is not None
+                    or _convert_cny_to_usd(
+                        round((_safe_float_price(s.get("price")) or 0.0) / float(normalized.get("sku_price_divisor") or 100.0), 2),
+                        cny_rate,
+                    ) > 0.0
+                )
+                for s in (normalized.get("sku_list") or [])
+            )
+            eff_price_usd = (
+                round(float(normalized["raw_price_usd"]), 2)
+                if normalized.get("raw_price_usd") is not None
+                else _convert_cny_to_usd(normalized["raw_price_cny"], cny_rate)
+            )
+            if eff_price_usd <= 0.0 and not has_pos_sku_price:
+                return "skipped", {
+                    "source_id": normalized["source_id"],
+                    "product_name": product_name,
+                    "reason": "Skipped product with 0.0 USD price",
                 }
 
             product = _import_single_yuwi_go_product(
