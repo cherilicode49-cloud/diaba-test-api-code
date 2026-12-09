@@ -2822,6 +2822,51 @@ YIWUGO_MARKET_PARTITIONS = [
 ]
 
 
+def _build_price_sub_slices(part_name, part_query, part_extra, depth):
+    """Subdivide a large Yiwugo partition (>6000 items) into stp/edp price-bracket slices."""
+    has_stp = "stp" in part_extra
+    stp = float(part_extra["stp"]) if has_stp and part_extra["stp"] is not None else None
+    edp = float(part_extra["edp"]) if part_extra.get("edp") is not None else None
+
+    if not has_stp:
+        ranges = [
+            (0, 1), (1, 3), (3, 5), (5, 10), (10, 20),
+            (20, 50), (50, 100), (100, 300), (300, 1000), (1000, None),
+        ]
+    elif edp is None:
+        if stp < 1000:
+            ranges = [(stp, 1000), (1000, 3000), (3000, None)]
+        elif stp < 5000:
+            ranges = [(stp, 5000), (5000, None)]
+        else:
+            return []
+    else:
+        if (edp - stp) <= 0.25:
+            return []
+        mid = round((stp + edp) / 2.0, 2)
+        if mid <= stp or mid >= edp:
+            return []
+        ranges = [(stp, mid), (mid, edp)]
+
+    sub_slices = []
+    for lo, hi in ranges:
+        sub_extra = dict(part_extra)
+        sub_extra["stp"] = str(lo)
+        if hi is not None:
+            sub_extra["edp"] = str(hi)
+        else:
+            sub_extra.pop("edp", None)
+        label = f"{lo}-{hi} CNY" if hi is not None else f"{lo}+ CNY"
+        base_name = part_name.split(" [")[0]
+        sub_slices.append({
+            "name": f"{base_name} [{label}]",
+            "q": part_query,
+            "extra": sub_extra,
+            "depth": depth + 1,
+        })
+    return sub_slices
+
+
 def _run_yuwi_go_full_job(
     job_id,
     cny_rate=7.0,
@@ -2837,11 +2882,12 @@ def _run_yuwi_go_full_job(
 ):
     """
     Automated Multi-Partition background worker.
-    - If search_query is supplied: crawls that query up to 100 pages.
-    - If search_query is empty (default full import): automatically iterates across
-      all 24+ Yiwugo Market & Floor physical partitions, crawling up to 100 pages per partition
-      and automatically bypassing Yiwugo's 100-page single-query limit.
+    - If search_query is supplied: crawls that query, subdividing by price brackets if >6,000 items.
+    - If search_query is empty (default full import): iterates across all Yiwugo Market & Floor
+      partitions and dynamically subdivides any slice with numfound > 6,000 by stp/edp price
+      brackets so all available products can be fetched beyond Yiwugo's 100-page/query cap.
     """
+    from collections import deque
     try:
         # Step 1: get token in background
         with YUWI_GO_JOBS_LOCK:
@@ -2858,31 +2904,84 @@ def _run_yuwi_go_full_job(
         with YUWI_GO_JOBS_LOCK:
             YUWI_GO_IMPORT_JOBS[job_id]["job_status"] = "running"
 
-        # Determine partition execution plan
+        # Determine initial partition execution queue
         if search_query:
-            partitions = [{"name": f"Search: {search_query}", "q": search_query}]
+            initial_parts = [{"name": f"Search: {search_query}", "q": search_query, "extra": {}, "depth": 0}]
         else:
-            partitions = YIWUGO_MARKET_PARTITIONS
+            initial_parts = [
+                {"name": p["name"], "q": p.get("q", ""), "extra": dict(p.get("extra") or {}), "depth": 0}
+                for p in YIWUGO_MARKET_PARTITIONS
+            ]
+
+        slice_queue = deque(initial_parts)
+        total_slices = len(slice_queue)
 
         with YUWI_GO_JOBS_LOCK:
             j = YUWI_GO_IMPORT_JOBS[job_id]
-            j["partitions_total"] = len(partitions)
+            j["partitions_total"] = total_slices
             j["partitions_completed"] = 0
-            j["current_partition"] = partitions[0]["name"]
-            j["total_pages_available"] = len(partitions) * 100
+            j["current_partition"] = slice_queue[0]["name"] if slice_queue else ""
+            j["total_pages_available"] = total_slices * 100
             j["end_page"] = 100
 
         print(
-            f"[Yiwugo Job {job_id}] Initialized Automated Multi-Partition Crawl across {len(partitions)} partitions.",
+            f"[Yiwugo Job {job_id}] Initialized Automated Multi-Partition Crawl across {total_slices} partitions (with dynamic >6000 price-bracket splitting).",
             flush=True,
         )
 
-        # Step 2: Iterate through each partition
-        for part_idx, part in enumerate(partitions, start=1):
+        # Step 2: Process slices dynamically
+        part_idx = 0
+        while slice_queue:
+            part = slice_queue.popleft()
             part_name = part["name"]
             part_query = part.get("q", "")
             part_extra = part.get("extra") or {}
+            depth = int(part.get("depth") or 0)
 
+            close_old_connections()
+            active_token = (cache.get(YIWUGO_TOKEN_CACHE_KEY) or access_token) if is_oauth_token else access_token
+
+            # Fetch page 1 first (or start_page if first partition) to inspect numfound
+            first_page_num = start_page if (part_idx == 0 and depth == 0) else 1
+            first_page_data = {}
+            for retry in range(3):
+                try:
+                    first_page_data = _fetch_yiwugo_live_page(
+                        access_token=active_token,
+                        page=first_page_num,
+                        page_size=page_size,
+                        search_query=part_query,
+                        is_oauth_token=is_oauth_token,
+                        extra_params=part_extra,
+                    )
+                    break
+                except Exception as p_err:
+                    if retry == 2:
+                        with YUWI_GO_JOBS_LOCK:
+                            YUWI_GO_IMPORT_JOBS[job_id]["last_error"] = f"[{part_name}] Page {first_page_num} failed: {p_err}"
+                        first_page_data = {}
+                    else:
+                        time.sleep(1.5)
+
+            numfound = int((first_page_data or {}).get("numfound") or 0)
+            if first_page_num == 1 and numfound > 6000 and depth < 4:
+                sub_slices = _build_price_sub_slices(part_name, part_query, part_extra, depth)
+                if sub_slices:
+                    for sub in reversed(sub_slices):
+                        slice_queue.appendleft(sub)
+                    total_slices += len(sub_slices) - 1
+                    with YUWI_GO_JOBS_LOCK:
+                        j = YUWI_GO_IMPORT_JOBS.get(job_id)
+                        if j:
+                            j["partitions_total"] = total_slices
+                            j["total_pages_available"] = total_slices * 100
+                    print(
+                        f"[Yiwugo Job {job_id}] [{part_name}] numfound={numfound} (>6000 cap) -> subdivided into {len(sub_slices)} price-bracket slices.",
+                        flush=True,
+                    )
+                    continue
+
+            part_idx += 1
             with YUWI_GO_JOBS_LOCK:
                 j = YUWI_GO_IMPORT_JOBS.get(job_id)
                 if j:
@@ -2890,41 +2989,43 @@ def _run_yuwi_go_full_job(
                     j["partition_index"] = part_idx
 
             print(
-                f"\n[Yiwugo Job {job_id}] >>> Starting Partition {part_idx}/{len(partitions)}: {part_name} <<<",
+                f"\n[Yiwugo Job {job_id}] >>> Starting Slice {part_idx}/{total_slices}: {part_name} (numfound={numfound}) <<<",
                 flush=True,
             )
 
-            # Each partition supports up to 100 pages in Yiwugo
+            # Each slice supports up to 100 pages in Yiwugo
             max_partition_pages = 100
-            for current_page in range(start_page if part_idx == 1 else 1, max_partition_pages + 1):
+            for current_page in range(first_page_num, max_partition_pages + 1):
                 close_old_connections()
                 active_token = (cache.get(YIWUGO_TOKEN_CACHE_KEY) or access_token) if is_oauth_token else access_token
 
-                page_data = {}
-                for retry in range(3):
-                    try:
-                        page_data = _fetch_yiwugo_live_page(
-                            access_token=active_token,
-                            page=current_page,
-                            page_size=page_size,
-                            search_query=part_query,
-                            is_oauth_token=is_oauth_token,
-                            extra_params=part_extra,
-                        )
-                        break
-                    except Exception as p_err:
-                        if retry == 2:
-                            with YUWI_GO_JOBS_LOCK:
-                                YUWI_GO_IMPORT_JOBS[job_id]["last_error"] = f"[{part_name}] Page {current_page} failed: {p_err}"
-                            page_data = {}
-                        else:
-                            time.sleep(1.5)
+                if current_page == first_page_num:
+                    page_data = first_page_data
+                else:
+                    page_data = {}
+                    for retry in range(3):
+                        try:
+                            page_data = _fetch_yiwugo_live_page(
+                                access_token=active_token,
+                                page=current_page,
+                                page_size=page_size,
+                                search_query=part_query,
+                                is_oauth_token=is_oauth_token,
+                                extra_params=part_extra,
+                            )
+                            break
+                        except Exception as p_err:
+                            if retry == 2:
+                                with YUWI_GO_JOBS_LOCK:
+                                    YUWI_GO_IMPORT_JOBS[job_id]["last_error"] = f"[{part_name}] Page {current_page} failed: {p_err}"
+                                page_data = {}
+                            else:
+                                time.sleep(1.5)
 
                 page_items = list((page_data or {}).get("prslist") or [])
                 if not page_items:
-                    # When page is empty, this partition reached its end (e.g. at page 20, 50, or 100)
                     print(
-                        f"[Yiwugo Job {job_id}] Partition {part_idx}/{len(partitions)} ({part_name}) completed at page {current_page - 1}. Moving to next partition...",
+                        f"[Yiwugo Job {job_id}] Slice {part_idx}/{total_slices} ({part_name}) completed at page {current_page - 1}. Moving to next slice...",
                         flush=True,
                     )
                     break

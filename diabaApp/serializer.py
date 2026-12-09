@@ -2391,11 +2391,16 @@ class ProductInquirySerializer(serializers.ModelSerializer):
 
     
     
+    image = serializers.SerializerMethodField()
     images = serializers.SerializerMethodField()
 
     class Meta:
         model = models.ProductInquiry
         fields = '__all__'
+
+    def get_image(self, obj):
+        first_img = models.ProductInquiryImages.objects.filter(inquiry=obj.id).first()
+        return first_img.image.url if (first_img and first_img.image) else None
 
     def get_images(self, obj):
         images = models.ProductInquiryImages.objects.filter(inquiry=obj.id)

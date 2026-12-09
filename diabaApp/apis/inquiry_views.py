@@ -256,20 +256,20 @@ def web_product_inquiry_create(request):
     """
     POST /api/web_product_inquiry_create/
     JWT-authenticated web endpoint for product inquiry submission (same flow as product_inquiry_form).
-    Supports multipart/form-data (with images_0/images) and application/json.
+    Accepts form-data (multipart/form-data / application/x-www-form-urlencoded) only.
     """
     if request.method != "POST":
         return HttpResponse(JSONRenderer().render({'status': False, 'message': 'POST method required'}), content_type='application/json', status=405)
 
+    if request.content_type and 'application/json' in request.content_type.lower():
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Only form-data is supported for this endpoint.'}),
+            content_type='application/json',
+            status=415,
+        )
+
     try:
-        data_dict = {}
-        if request.content_type and 'application/json' in request.content_type and request.body:
-            parsed = JSONParser().parse(io.BytesIO(request.body))
-            if isinstance(parsed, dict):
-                data_dict.update(parsed)
-        else:
-            for k, v in request.POST.items():
-                data_dict[k] = v
+        data_dict = {k: v for k, v in request.POST.items()}
 
         raw_pd = data_dict.get("product_data")
         if raw_pd is None and data_dict.get("product_name"):
@@ -292,7 +292,7 @@ def web_product_inquiry_create(request):
                 content_type='application/json',
                 status=400,
             )
-
+        print(data_dict, 'data_dictdata_dict')
         customer_id = request.customer.id
         setting = models.InquirySetting.objects.all().first()
         configured_price = float(setting.inquiry_price) if (setting and setting.inquiry_price is not None) else 0.0
@@ -362,8 +362,19 @@ def web_product_inquiry_create(request):
                 images = (
                     request.FILES.getlist(f"images_{index}") or
                     request.FILES.getlist(f"images_{index}[]") or
-                    (request.FILES.getlist("images") if len(product_data) == 1 else []) or
-                    (request.FILES.getlist("images[]") if len(product_data) == 1 else [])
+                    request.FILES.getlist(f"images[{index}]") or
+                    request.FILES.getlist(f"images[{index}][]") or
+                    request.FILES.getlist(f"image_{index}") or
+                    request.FILES.getlist(f"image_{index}[]") or
+                    request.FILES.getlist(f"image[{index}]") or
+                    (
+                        request.FILES.getlist("images")
+                        or request.FILES.getlist("images[]")
+                        or request.FILES.getlist("image")
+                        or request.FILES.getlist("image[]")
+                        or [file_obj for _, file_list in request.FILES.lists() for file_obj in file_list]
+                        if len(product_data) == 1 else []
+                    )
                 )
                 for image in images:
                     models.ProductInquiryImages.objects.create(inquiry=product_inquiry, image=image)
