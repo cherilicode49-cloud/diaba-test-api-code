@@ -24,7 +24,7 @@ from django.utils import timezone
 
 from diabaApp.serializer import ProductInquirySerializer, VendorDelayNoteSerializer, VendorDetailExistsInDelayNote
 from diabaApp.apis.wallet_views import get_all_currency_rates, convert_to_usd, calculate_locked_values
-from diabaApp.auth_helper import admin_token_required
+from diabaApp.auth_helper import admin_token_required, strict_customer_token_required
 
 BASE_URL = settings.BASE_URL
 IMAGE_URL = settings.IMAGE_URL
@@ -248,6 +248,283 @@ def product_inquiry_form(request):
             'message': 'something went wrong'
         }
         return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=500)
+
+
+@csrf_exempt
+@strict_customer_token_required
+def web_product_inquiry_create(request):
+    """
+    POST /api/web_product_inquiry_create/
+    JWT-authenticated web endpoint for product inquiry submission (same flow as product_inquiry_form).
+    Supports multipart/form-data (with images_0/images) and application/json.
+    """
+    if request.method != "POST":
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'POST method required'}), content_type='application/json', status=405)
+
+    try:
+        data_dict = {}
+        if request.content_type and 'application/json' in request.content_type and request.body:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                data_dict.update(parsed)
+        else:
+            for k, v in request.POST.items():
+                data_dict[k] = v
+
+        raw_pd = data_dict.get("product_data")
+        if raw_pd is None and data_dict.get("product_name"):
+            product_data = [{
+                "product_name": data_dict.get("product_name"),
+                "description": data_dict.get("description"),
+                "quantity": data_dict.get("quantity", 1),
+                "currency": data_dict.get("currency") or data_dict.get("currency_code"),
+            }]
+        elif isinstance(raw_pd, str):
+            product_data = json.loads(raw_pd)
+        elif isinstance(raw_pd, list):
+            product_data = raw_pd
+        else:
+            product_data = []
+
+        if not product_data:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'product_data or product_name is required.'}),
+                content_type='application/json',
+                status=400,
+            )
+
+        customer_id = request.customer.id
+        setting = models.InquirySetting.objects.all().first()
+        configured_price = float(setting.inquiry_price) if (setting and setting.inquiry_price is not None) else 0.0
+        configured_currency = (setting.inquiry_currency if (setting and setting.inquiry_currency) else "XOF").upper().strip()
+
+        raw_is_free = data_dict.get("is_free_inquiry")
+        if raw_is_free is not None:
+            is_free_inquiry = raw_is_free.strip().lower() in ['true', '1', 'yes'] if isinstance(raw_is_free, str) else bool(raw_is_free)
+        else:
+            is_free_inquiry = setting.free_inquiry if setting else False
+
+        raw_amount = data_dict.get("amount") or data_dict.get("total_amount")
+        bictorys_id = data_dict.get("bictorys_transaction_id")
+        payment_ref = data_dict.get("payment_reference")
+        raw_currency = data_dict.get("currency") or data_dict.get("currency_code") or data_dict.get("currency_name")
+        if not raw_currency and isinstance(product_data, list) and len(product_data) > 0:
+            raw_currency = product_data[0].get("currency") or product_data[0].get("currency_code")
+        currency = (raw_currency or configured_currency or "XOF").upper().strip()
+
+        if is_free_inquiry:
+            payment_type = "Free"
+            payment_id = bictorys_id or f"FREE-{uuid.uuid4().hex[:10].upper()}"
+            reference_id = payment_ref or f"FREE-REF-{uuid.uuid4().hex[:8].upper()}"
+            total_amount = "0"
+            status_val = "Success"
+        else:
+            payment_type = data_dict.get("payment_type", "Bictorys") or "Bictorys"
+            payment_id = bictorys_id or f"TX-{uuid.uuid4().hex[:10].upper()}"
+            reference_id = payment_ref or f"REF-{uuid.uuid4().hex[:8].upper()}"
+            total_amount = str(raw_amount) if raw_amount is not None else str(configured_price)
+            status_val = "Success"
+
+        with transaction.atomic():
+            payment_transaction = models.ProductRequestTransaction.objects.create(
+                customer_id=customer_id,
+                payment_type=payment_type,
+                payment_id=payment_id,
+                reference_id=reference_id,
+                total_amount=total_amount,
+                currency=currency,
+                status=status_val,
+                created_at=timezone.now().strftime('%Y-%m-%d %H:%M:%S'),
+            )
+            inquiry_code = f"INQ-{uuid.uuid4().hex[:8].upper()}"
+            created_inquiry_ids = []
+
+            for index, product in enumerate(product_data):
+                try:
+                    qty = int(product.get("quantity"))
+                except (ValueError, TypeError):
+                    return HttpResponse(
+                        JSONRenderer().render({'status': False, 'message': 'Quantity should be an integer.'}),
+                        content_type='application/json',
+                        status=406,
+                    )
+                product_inquiry = models.ProductInquiry.objects.create(
+                    transaction_id=payment_transaction.id,
+                    customer_id=customer_id,
+                    inquiry_code=inquiry_code,
+                    product_name=product.get("product_name"),
+                    description=product.get("description"),
+                    quantity=qty,
+                    created_at=timezone.now(),
+                )
+                created_inquiry_ids.append(product_inquiry.id)
+
+                images = (
+                    request.FILES.getlist(f"images_{index}") or
+                    request.FILES.getlist(f"images_{index}[]") or
+                    (request.FILES.getlist("images") if len(product_data) == 1 else []) or
+                    (request.FILES.getlist("images[]") if len(product_data) == 1 else [])
+                )
+                for image in images:
+                    models.ProductInquiryImages.objects.create(inquiry=product_inquiry, image=image)
+
+            wallet_credit_info = None
+            if not is_free_inquiry:
+                try:
+                    payable_num = float(str(total_amount).replace(',', '').strip())
+                except (ValueError, TypeError):
+                    payable_num = 0.0
+                if payable_num > 0:
+                    now = timezone.now()
+                    rates = get_all_currency_rates()
+                    sent_curr = (currency or configured_currency or "XOF").upper().strip()
+                    usd_amount = convert_to_usd(payable_num, sent_curr, rates)
+                    locked_values = calculate_locked_values(usd_amount, rates)
+                    locked_values[sent_curr] = round(payable_num, 2)
+
+                    customer = request.customer
+                    wallet = models.CustomerWallet.objects.select_for_update().filter(customer=customer).first()
+                    if not wallet:
+                        wallet = models.CustomerWallet.objects.create(
+                            customer=customer,
+                            balance=Decimal(str(round(payable_num, 2))),
+                            currency=sent_curr,
+                            status='Active',
+                        )
+                        balance_before = Decimal('0.00')
+                        balance_after = wallet.balance
+                    else:
+                        balance_before = wallet.balance
+                        if wallet.balance == 0:
+                            wallet.currency = sent_curr
+                            credit_val = Decimal(str(round(payable_num, 2)))
+                        elif wallet.currency.upper() == sent_curr:
+                            credit_val = Decimal(str(round(payable_num, 2)))
+                        else:
+                            wallet_rate = rates.get(wallet.currency.upper(), 1.0)
+                            converted_val = round(usd_amount * wallet_rate, 2) if wallet.currency.upper() != 'USD' else round(usd_amount, 2)
+                            credit_val = Decimal(str(converted_val))
+                        balance_after = balance_before + credit_val
+                        wallet.balance = balance_after
+                        wallet.save(update_fields=['balance', 'currency', 'updated_at'])
+
+                    tx_ref = f"WTX-INQ-{now.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
+                    models.WalletTransaction.objects.create(
+                        wallet=wallet,
+                        customer=customer,
+                        transaction_type='Credit',
+                        amount=Decimal(str(round(payable_num, 2))),
+                        currency=sent_curr,
+                        balance_before=balance_before,
+                        balance_after=balance_after,
+                        source_type='Inquiry_Payment',
+                        source_id=inquiry_code,
+                        transaction_ref=tx_ref,
+                        description=f"Automatic inquiry transfer to wallet: {inquiry_code} ({payable_num} {sent_curr})",
+                        rates_snapshot=rates,
+                        locked_values=locked_values,
+                        status='Success',
+                    )
+                    payment_transaction.is_wallet_transferred = True
+                    payment_transaction.wallet_transferred_at = now
+                    payment_transaction.save(update_fields=['is_wallet_transferred', 'wallet_transferred_at'])
+                    models.ProductInquiry.objects.filter(id__in=created_inquiry_ids).update(
+                        is_wallet_transferred=True,
+                        wallet_transferred_at=now,
+                    )
+                    wallet_credit_info = {
+                        'transaction_ref': tx_ref,
+                        'credited_amount': payable_num,
+                        'currency': sent_curr,
+                        'wallet_balance': float(wallet.balance),
+                        'wallet_currency': wallet.currency,
+                        'locked_values': locked_values,
+                    }
+
+        res = {
+            'status': True,
+            'message': 'Inquiry Submitted Successfully',
+            'inquiry_code': inquiry_code,
+            'inquiry_ids': created_inquiry_ids,
+            'is_free_inquiry': is_free_inquiry,
+            'wallet_credited': bool(wallet_credit_info),
+        }
+        if wallet_credit_info:
+            res['wallet_data'] = wallet_credit_info
+        return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
+    except Exception as e:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': f'Failed to submit inquiry: {str(e)}'}), content_type='application/json', status=500)
+
+
+@csrf_exempt
+@strict_customer_token_required
+def web_customer_inquiry_list(request):
+    """
+    GET / POST /api/web_customer_inquiry_list/
+    JWT-authenticated web endpoint returning the logged-in customer's inquiries.
+    """
+    if request.method not in ["GET", "POST"]:
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    python_data = {}
+    if request.method == "POST" and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                python_data.update(parsed)
+        except Exception:
+            pass
+    for k, v in request.GET.items():
+        python_data.setdefault(k, v)
+
+    try:
+        page_number = max(int(python_data.get('page_number') or python_data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = max(int(python_data.get('row_data') or python_data.get('row_size') or python_data.get('page_size') or 10), 1)
+    except (ValueError, TypeError):
+        row_size = 10
+
+    status_filter = str(python_data.get('status') or '').strip()
+    search_str = str(python_data.get('search') or '').strip()
+
+    base_qs = models.ProductInquiry.objects.filter(customer=request.customer.id).order_by('-id')
+    if search_str:
+        base_qs = base_qs.filter(
+            Q(product_name__icontains=search_str) |
+            Q(inquiry_code__icontains=search_str) |
+            Q(description__icontains=search_str)
+        )
+
+    counts = {
+        'all': base_qs.count(),
+        'pending': base_qs.filter(status__iexact='Pending').count(),
+        'closed': base_qs.filter(status__iexact='Closed').count(),
+    }
+
+    filtered_qs = base_qs
+    if status_filter and status_filter.lower() != 'all':
+        filtered_qs = filtered_qs.filter(status__iexact=status_filter)
+
+    total_records = filtered_qs.count()
+    total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+    last_row = row_size * page_number
+    first_row = last_row - row_size
+
+    serialiser = ProductInquirySerializer(filtered_qs[first_row:last_row], many=True).data
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'data': serialiser,
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+            'counts': counts,
+        }),
+        content_type='application/json',
+        status=200,
+    )
 
 
 

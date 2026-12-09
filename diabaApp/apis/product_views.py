@@ -1503,7 +1503,10 @@ def product_search(request):
 
         product_list = smart_product_search(
             search,
-            base_queryset=models.ProductDetail.objects.filter(status='Active'),
+            base_queryset=models.ProductDetail.objects.filter(status='Active').select_related(
+                'category', 'subcategory', 'country_of_origin'
+            ),
+            limit=100,
         )
 
         product_serializer = ProductDataSerializer(product_list, many=True,context = {'country':country}).data
@@ -1674,7 +1677,7 @@ def product_search_by_tag(request):
             'Egypt'
         )
 
-        search = str(search or "").strip()
+        search = re.sub(r"\s+", " ", str(search or "")).strip()
 
         if search.lower() == 'null':
             search = ""
@@ -5755,7 +5758,27 @@ def web_product_list(request):
         except (ValueError, TypeError):
             pass
 
-    search = str(python_data.get('search') or '').strip()
+    # MOQ (Minimum Order Quantity) filters: moq / max_moq (<=), min_moq (>=)
+    max_moq_raw = python_data.get('moq') if python_data.get('moq') not in [None, '', 'null'] else python_data.get('max_moq')
+    min_moq_raw = python_data.get('min_moq') or python_data.get('min_order_quantity')
+    if max_moq_raw not in [None, '', 'null']:
+        try:
+            max_moq_val = int(max_moq_raw)
+            qs = qs.filter(min_order_quantity__regex=r'^\d+$').annotate(
+                _moq_int=Cast('min_order_quantity', IntegerField())
+            ).filter(_moq_int__lte=max_moq_val)
+        except (ValueError, TypeError):
+            pass
+    if min_moq_raw not in [None, '', 'null']:
+        try:
+            min_moq_val = int(min_moq_raw)
+            qs = qs.filter(min_order_quantity__regex=r'^\d+$').annotate(
+                _moq_int=Cast('min_order_quantity', IntegerField())
+            ).filter(_moq_int__gte=min_moq_val)
+        except (ValueError, TypeError):
+            pass
+
+    search = re.sub(r"\s+", " ", str(python_data.get('search') or '')).strip()
     if search.lower() == 'null':
         search = ''
 
@@ -5764,7 +5787,10 @@ def web_product_list(request):
         sort_by = 'relevance' if search else 'random'
 
     if search:
-        qs = smart_product_search(search, base_queryset=qs)
+        qs = smart_product_search(
+            search,
+            base_queryset=qs.select_related('category', 'subcategory', 'country_of_origin'),
+        )
 
     seed = None
     if sort_by == 'newest':

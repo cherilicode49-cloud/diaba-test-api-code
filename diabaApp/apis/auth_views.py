@@ -1009,6 +1009,7 @@ def web_register(request):
     date_time = timezone.now().strftime('%Y-%m-%d, %H:%M:%S')
     import secrets
     otp = ''.join(secrets.choice('123456789') for _ in range(4))
+    otp = 1234 ## for testing purpose 
 
     models.CustomerDetail.objects.create(
         mobileNumber=mobileNumber,

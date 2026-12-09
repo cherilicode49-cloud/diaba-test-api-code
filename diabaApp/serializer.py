@@ -1042,12 +1042,13 @@ class ProductDataSerializer(serializers.ModelSerializer):
 
 
 class WebProductDataSerializer(ProductDataSerializer):
-    """Website product card serializer including up to 4 product images."""
+    """Website product card serializer including up to 4 product images and MOQ."""
     images = serializers.SerializerMethodField()
+    moq = serializers.ReadOnlyField(source='min_order_quantity')
 
     class Meta(ProductDataSerializer.Meta):
         fields = ProductDataSerializer.Meta.fields + [
-            'product_image_2', 'product_image_3', 'product_image_4', 'images'
+            'min_order_quantity', 'moq', 'product_image_2', 'product_image_3', 'product_image_4', 'images'
         ]
 
     def get_images(self, obj):

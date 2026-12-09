@@ -1,7 +1,7 @@
 import re
 import logging
 import unicodedata
-from django.db.models import Q, Case, When, IntegerField, Value
+from django.db.models import Q, Case, When, IntegerField, Value, Exists, OuterRef
 from django.db.models.functions import Greatest
 from django.contrib.postgres.search import TrigramWordSimilarity
 from diabaApp import models
@@ -114,7 +114,7 @@ def expand_search_terms(search_text):
     - direct_term_groups: exact word, repeat-collapsed, stems, and direct EN<->FR translations.
     - broad_term_groups: direct terms + broader category/product synonyms.
     """
-    raw = str(search_text or "").strip()
+    raw = re.sub(r"\s+", " ", str(search_text or "")).strip()
     if not raw or raw.lower() == "null":
         return "", [], []
 
@@ -172,10 +172,32 @@ def _prune_redundant_terms(terms):
     return kept_raw
 
 
+def _tag_exists_q(terms):
+    """Non-multiplying EXISTS subquery for ProductTag matching (avoids M2M row duplication)."""
+    tag_q = Q()
+    for t in terms:
+        tag_q |= Q(tag__unaccent__icontains=t)
+    return Exists(models.ProductTag.objects.filter(productdetail=OuterRef("pk")).filter(tag_q))
+
+
+def _build_indexed_word_field_q(terms):
+    """Matches any term in `terms` on the 4 raw gin_trgm_ops-indexed fields using plain icontains."""
+    q = Q()
+    for t in terms:
+        q |= (
+            Q(product_name__icontains=t)
+            | Q(product_name_french__icontains=t)
+            | Q(product_code__icontains=t)
+            | Q(refpro__icontains=t)
+        )
+    return q
+
+
 def _build_word_field_q(terms, include_description=False):
     """Matches any term in `terms` across structured product fields (and optionally description)."""
-    q = Q()
-    for t in _prune_redundant_terms(terms):
+    pruned = _prune_redundant_terms(terms)
+    q = _tag_exists_q(pruned)
+    for t in pruned:
         field_q = (
             Q(product_name__unaccent__icontains=t)
             | Q(product_name_french__unaccent__icontains=t)
@@ -185,7 +207,6 @@ def _build_word_field_q(terms, include_description=False):
             | Q(category__category_french__unaccent__icontains=t)
             | Q(subcategory__subcategory__unaccent__icontains=t)
             | Q(subcategory__subcategory_french__unaccent__icontains=t)
-            | Q(tag__tag__unaccent__icontains=t)
         )
         if include_description:
             field_q |= (
@@ -196,7 +217,7 @@ def _build_word_field_q(terms, include_description=False):
     return q
 
 
-def _rank_and_order(queryset, raw, term_groups, default_rank=30):
+def _rank_and_order(queryset, raw, term_groups, default_rank=30, include_cat_tag=True):
     """Annotates relevance rank (prefix > exact title > category/subcategory/tag > other) and orders."""
     prefix_q = (
         Q(product_name__unaccent__istartswith=raw)
@@ -210,28 +231,30 @@ def _rank_and_order(queryset, raw, term_groups, default_rank=30):
         | Q(product_code__unaccent__icontains=raw)
         | Q(refpro__unaccent__icontains=raw)
     )
-    first_terms = _prune_redundant_terms(term_groups[0])
-    cat_tag_q = Q()
-    for t in first_terms:
-        cat_tag_q |= (
-            Q(category__category__unaccent__icontains=t)
-            | Q(category__category_french__unaccent__icontains=t)
-            | Q(subcategory__subcategory__unaccent__icontains=t)
-            | Q(subcategory__subcategory_french__unaccent__icontains=t)
-            | Q(tag__tag__unaccent__icontains=t)
-        )
+    whens = [
+        When(prefix_q, then=Value(120)),
+        When(name_exact_q, then=Value(100)),
+    ]
+    if include_cat_tag and term_groups:
+        first_terms = _prune_redundant_terms(term_groups[0])
+        cat_tag_q = _tag_exists_q(first_terms)
+        for t in first_terms:
+            cat_tag_q |= (
+                Q(category__category__unaccent__icontains=t)
+                | Q(category__category_french__unaccent__icontains=t)
+                | Q(subcategory__subcategory__unaccent__icontains=t)
+                | Q(subcategory__subcategory_french__unaccent__icontains=t)
+            )
+        whens.append(When(cat_tag_q, then=Value(60)))
 
     return (
         queryset.annotate(
             search_rank=Case(
-                When(prefix_q, then=Value(120)),
-                When(name_exact_q, then=Value(100)),
-                When(cat_tag_q, then=Value(60)),
+                *whens,
                 default=Value(default_rank),
                 output_field=IntegerField(),
             )
         )
-        .distinct()
         .order_by("-search_rank", "product_name")
     )
 
@@ -258,15 +281,35 @@ def smart_product_search(search_text, base_queryset=None, limit=None, enable_ai=
             return rows if rows else None
         return tier_qs if tier_qs.exists() else None
 
-    # 0. Fast exact phrase / SKU / refpro hit for multi-word queries (zero M2M tag joins)
+    # 0. Fast exact phrase / SKU / refpro hit for multi-word queries (zero M2M/category joins)
     if len(direct_groups) >= 2:
+        # 0a. Plain icontains first so PostgreSQL can use raw gin_trgm_ops indexes
+        indexed_phrase_q = (
+            Q(product_name__icontains=raw)
+            | Q(product_name_french__icontains=raw)
+            | Q(product_code__icontains=raw)
+            | Q(refpro__icontains=raw)
+        )
+        hit = _pick(_rank_and_order(qs.filter(indexed_phrase_q), raw, direct_groups, default_rank=100, include_cat_tag=False))
+        if hit is not None:
+            return hit
+
+        # 0b. Accent-insensitive exact phrase fallback (handles e.g. unaccented paste vs accented DB title)
         exact_phrase_q = (
             Q(product_name__unaccent__icontains=raw)
             | Q(product_name_french__unaccent__icontains=raw)
             | Q(product_code__unaccent__icontains=raw)
             | Q(refpro__unaccent__icontains=raw)
         )
-        hit = _pick(_rank_and_order(qs.filter(exact_phrase_q), raw, direct_groups, default_rank=100))
+        hit = _pick(_rank_and_order(qs.filter(exact_phrase_q), raw, direct_groups, default_rank=100, include_cat_tag=False))
+        if hit is not None:
+            return hit
+
+        # 0c. Multi-word AND across the 4 gin_trgm_ops-indexed fields (handles dash/punctuation mismatches fast)
+        indexed_and_q = Q()
+        for terms in direct_groups:
+            indexed_and_q &= _build_indexed_word_field_q(terms)
+        hit = _pick(_rank_and_order(qs.filter(indexed_and_q), raw, direct_groups, default_rank=80, include_cat_tag=False))
         if hit is not None:
             return hit
 
@@ -306,24 +349,18 @@ def smart_product_search(search_text, base_queryset=None, limit=None, enable_ai=
         if hit is not None:
             return hit
 
-    # 3. Typo-tolerant fallback using TrigramWordSimilarity across names, categories, subcategories, tags
+    # 5. Typo-tolerant fallback using TrigramWordSimilarity across core indexed/short fields (no M2M tag join)
     fuzzy_query_str = re.sub(r"(.)\1+", r"\1", raw.lower())
     fuzzy_qs = qs.annotate(
         sim_name=TrigramWordSimilarity(fuzzy_query_str, "product_name"),
         sim_name_fr=TrigramWordSimilarity(fuzzy_query_str, "product_name_french"),
-        sim_cat=TrigramWordSimilarity(fuzzy_query_str, "category__category"),
-        sim_cat_fr=TrigramWordSimilarity(fuzzy_query_str, "category__category_french"),
-        sim_subcat=TrigramWordSimilarity(fuzzy_query_str, "subcategory__subcategory"),
-        sim_tag=TrigramWordSimilarity(fuzzy_query_str, "tag__tag"),
         sim_code=TrigramWordSimilarity(fuzzy_query_str, "product_code"),
         sim_ref=TrigramWordSimilarity(fuzzy_query_str, "refpro"),
     ).annotate(
-        best_sim=Greatest(
-            "sim_name", "sim_name_fr", "sim_cat", "sim_cat_fr", "sim_subcat", "sim_tag", "sim_code", "sim_ref"
-        )
+        best_sim=Greatest("sim_name", "sim_name_fr", "sim_code", "sim_ref")
     )
 
-    strict_fuzzy = fuzzy_qs.filter(best_sim__gt=0.25).distinct().order_by("-best_sim", "product_name")
+    strict_fuzzy = fuzzy_qs.filter(best_sim__gt=0.25).order_by("-best_sim", "product_name")
     if strict_fuzzy.exists():
         return strict_fuzzy[:limit] if limit else strict_fuzzy
 

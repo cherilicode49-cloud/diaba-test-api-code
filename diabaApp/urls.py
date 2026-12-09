@@ -54,6 +54,10 @@ urlpatterns = [
     path('api/web_token_refresh/', token_refresh_api, name='web_token_refresh'),
     path('api/web_profile/', web_profile, name='web_profile'),
     path('api/web_logout/', web_logout, name='web_logout'),
+    path('api/web_product_inquiry_create/', web_product_inquiry_create, name='web_product_inquiry_create'),
+    path('api/web_customer_inquiry_list/', web_customer_inquiry_list, name='web_customer_inquiry_list'),
+    path('api/web_container_request_create/', web_container_request_create, name='web_container_request_create'),
+    path('api/web_customer_container_request_list/', web_customer_container_request_list, name='web_customer_container_request_list'),
 
 
     path('api/app_dyanmic_setting_update/',app_dyanmic_setting_update, name='app_dyanmic_setting_update'), #done
