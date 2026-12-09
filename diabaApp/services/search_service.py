@@ -259,7 +259,7 @@ def _rank_and_order(queryset, raw, term_groups, default_rank=30, include_cat_tag
     )
 
 
-def smart_product_search(search_text, base_queryset=None, limit=None, enable_ai=True):
+def smart_product_search(search_text, base_queryset=None, limit=None, enable_ai=True, return_ids=False):
     """
     Tiered multi-field, bilingual, typo-tolerant product search:
     1. Direct terms (word, stems, direct EN<->FR translations) on structured fields (title, code, refpro, category, subcategory, tag).
@@ -273,9 +273,16 @@ def smart_product_search(search_text, base_queryset=None, limit=None, enable_ai=
 
     if not raw or not direct_groups:
         result = qs.distinct().order_by("product_name")
+        if return_ids:
+            res = result[:limit] if limit else result
+            return list(res.values_list("id", flat=True))
         return result[:limit] if limit else result
 
     def _pick(tier_qs):
+        if return_ids:
+            sliced = tier_qs[:limit] if limit is not None else tier_qs
+            ids = list(sliced.values_list("id", flat=True))
+            return ids if ids else None
         if limit is not None:
             rows = list(tier_qs[:limit])
             return rows if rows else None
@@ -321,27 +328,38 @@ def smart_product_search(search_text, base_queryset=None, limit=None, enable_ai=
     if hit is not None:
         return hit
 
-    # 2. Broad synonyms on structured fields
-    broad_and_q = Q()
-    for terms in broad_groups:
-        broad_and_q &= _build_word_field_q(terms, include_description=False)
-    hit = _pick(_rank_and_order(qs.filter(broad_and_q), raw, broad_groups, default_rank=50))
-    if hit is not None:
-        return hit
+    # 2. Broad synonyms on structured fields (skip for long pasted titles >= 4 words)
+    if len(direct_groups) < 4:
+        broad_and_q = Q()
+        for terms in broad_groups:
+            broad_and_q &= _build_word_field_q(terms, include_description=False)
+        hit = _pick(_rank_and_order(qs.filter(broad_and_q), raw, broad_groups, default_rank=50))
+        if hit is not None:
+            return hit
 
-    # 3. Broad synonyms including description / description_french
-    desc_and_q = Q()
-    for terms in broad_groups:
-        desc_and_q &= _build_word_field_q(terms, include_description=True)
-    hit = _pick(_rank_and_order(qs.filter(desc_and_q), raw, broad_groups, default_rank=30))
-    if hit is not None:
-        return hit
+        # 3. Broad synonyms including description / description_french
+        desc_and_q = Q()
+        for terms in broad_groups:
+            desc_and_q &= _build_word_field_q(terms, include_description=True)
+        hit = _pick(_rank_and_order(qs.filter(desc_and_q), raw, broad_groups, default_rank=30))
+        if hit is not None:
+            return hit
 
     # 4. If multi-word AND was too strict, try OR across the most distinctive words (>= 3 chars)
     if len(broad_groups) > 1:
         or_groups = [g for g in broad_groups if any(len(str(t)) >= 3 for t in g)] or broad_groups
         if len(or_groups) > 4:
             or_groups = sorted(or_groups, key=lambda g: max((len(str(t)) for t in g), default=0), reverse=True)[:4]
+
+        # 4a. Fast indexed OR across the 4 gin_trgm_ops-indexed fields first
+        indexed_or_query = Q()
+        for terms in or_groups:
+            indexed_or_query |= _build_indexed_word_field_q(terms)
+        hit = _pick(_rank_and_order(qs.filter(indexed_or_query), raw, or_groups, default_rank=20, include_cat_tag=False))
+        if hit is not None:
+            return hit
+
+        # 4b. Unaccent + category/tag OR fallback
         or_query = Q()
         for terms in or_groups:
             or_query |= _build_word_field_q(terms, include_description=False)
@@ -361,8 +379,9 @@ def smart_product_search(search_text, base_queryset=None, limit=None, enable_ai=
     )
 
     strict_fuzzy = fuzzy_qs.filter(best_sim__gt=0.25).order_by("-best_sim", "product_name")
-    if strict_fuzzy.exists():
-        return strict_fuzzy[:limit] if limit else strict_fuzzy
+    hit = _pick(strict_fuzzy)
+    if hit is not None:
+        return hit
 
     # 6. AI Multimodal Semantic Search (CLIP text-to-text + text-to-image via FAISS)
     if enable_ai:
@@ -377,10 +396,14 @@ def smart_product_search(search_text, base_queryset=None, limit=None, enable_ai=
                     .distinct()
                     .order_by("ai_rank")
                 )
-                if ai_qs.exists():
-                    return ai_qs[:limit] if limit else ai_qs
+                hit = _pick(ai_qs)
+                if hit is not None:
+                    return hit
         except Exception as exc:
             logger.warning("AI semantic search fallback error: %s", exc)
 
     relaxed_fuzzy = fuzzy_qs.filter(best_sim__gt=0.18).distinct().order_by("-best_sim", "product_name")
+    if return_ids:
+        res = relaxed_fuzzy[:limit] if limit else relaxed_fuzzy
+        return list(res.values_list("id", flat=True))
     return relaxed_fuzzy[:limit] if limit else relaxed_fuzzy

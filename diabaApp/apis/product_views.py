@@ -2113,12 +2113,12 @@ def all_product_list(request):
     # Apply smart search once, then compute counts & main_qs from matched IDs
     has_search = search_key not in [None, '', 'null'] and str(search_key).strip() != ''
     if has_search:
-        searched_qs = smart_product_search(
+        matched_ids = smart_product_search(
             search_key,
             base_queryset=models.ProductDetail.objects.filter(filter_condition),
             enable_ai=False,
+            return_ids=True,
         )
-        matched_ids = list(searched_qs.values_list('id', flat=True))
         if matched_ids:
             id_qs = models.ProductDetail.objects.filter(id__in=matched_ids)
             counts_agg = id_qs.aggregate(
@@ -5786,11 +5786,20 @@ def web_product_list(request):
     if not sort_by:
         sort_by = 'relevance' if search else 'random'
 
+    matched_ids = None
     if search:
-        qs = smart_product_search(
-            search,
-            base_queryset=qs.select_related('category', 'subcategory', 'country_of_origin'),
-        )
+        search_base_qs = qs.select_related('category', 'subcategory', 'country_of_origin')
+        if sort_by == 'relevance':
+            matched_ids = smart_product_search(
+                search,
+                base_queryset=search_base_qs,
+                return_ids=True,
+            )
+        else:
+            qs = smart_product_search(
+                search,
+                base_queryset=search_base_qs,
+            )
 
     seed = None
     if sort_by == 'newest':
@@ -5806,8 +5815,18 @@ def web_product_list(request):
         total_records = ordered_qs.count()
         page_products = ordered_qs[first_row:last_row]
     elif sort_by == 'relevance' and search:
-        total_records = qs.count()
-        page_products = qs[first_row:last_row]
+        total_records = len(matched_ids)
+        page_ids = matched_ids[first_row:last_row]
+        if page_ids:
+            prod_map = {
+                p.id: p
+                for p in models.ProductDetail.objects.filter(id__in=page_ids).select_related(
+                    'category', 'subcategory', 'country_of_origin'
+                )
+            }
+            page_products = [prod_map[pid] for pid in page_ids if pid in prod_map]
+        else:
+            page_products = []
     else:
         # Random order with 30-min per-user/IP cached seed for stable page refreshes
         force_refresh = str(python_data.get('refresh') or '').strip().lower() in ['true', '1', 'yes']
