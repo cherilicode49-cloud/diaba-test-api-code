@@ -26,8 +26,17 @@ TOKEN_REQUIRED_PATHS = {
     # Cart & Wishlist (Server Sync)
     '/api/add_to_cart/',
     '/api/add_to_wishlist/',
+    '/api/web_wishlist_toggle/',
+    '/api/web_customer_wishlist/',
     '/api/product_remove_from_cart/',
     '/api/customer_cart_check/',
+    # Web Customer Authenticated Endpoints
+    '/api/web_profile/',
+    '/api/web_logout/',
+    '/api/web_product_inquiry_create/',
+    '/api/web_customer_inquiry_list/',
+    '/api/web_container_request_create/',
+    '/api/web_customer_container_request_list/',
     # Orders & Payments
     '/api/order_create/',
     '/api/order_create_wave_orange/',
@@ -1152,7 +1161,16 @@ def build_openapi_spec(base_url=""):
             operation['x-auth-tier'] = auth_tier
 
             # Query parameters
-            for qp in meta['query_params']:
+            query_params_list = list(meta['query_params'])
+            if method_key == 'get':
+                if path == '/api/web_customer_wishlist/':
+                    query_params_list = ['page_number', 'row_data', 'currencyCode', 'countryCallingCode', 'countryName']
+                elif path == '/api/all_category_list/':
+                    query_params_list = ['page_number', 'row_data', 'search_key', 'status']
+                elif path == '/api/all_subcategory_list/':
+                    query_params_list = ['page_number', 'row_data', 'search_key', 'category_id', 'status']
+
+            for qp in query_params_list:
                 p_schema = guess_type_and_schema(qp)
                 operation['parameters'].append({
                     'name': qp,
@@ -1188,6 +1206,21 @@ def build_openapi_spec(base_url=""):
                     all_body = ['country']
                 if path in ['/api/v1/app/version-check/', '/api/v1/app/version-check', '/api/app_version_check/']:
                     all_body = ['platform', 'app_version']
+                if path == '/api/web_wishlist_toggle/':
+                    all_body = ['product_id']
+                if path == '/api/web_customer_wishlist/':
+                    all_body = ['page_number', 'row_data', 'currencyCode', 'countryCallingCode', 'countryName']
+                if path == '/api/all_category_list/':
+                    all_body = ['page_number', 'row_data', 'search_key', 'status']
+                if path == '/api/all_subcategory_list/':
+                    all_body = ['page_number', 'row_data', 'search_key', 'category_id', 'status']
+                if path == '/api/web_product_inquiry_create/':
+                    all_body = [
+                        'product_name', 'description', 'quantity', 'currency',
+                        'product_data', 'is_free_inquiry', 'amount', 'payment_type',
+                        'bictorys_transaction_id', 'payment_reference',
+                    ]
+                    files = ['image', 'images', 'images_0']
                 if path in ['/api/v1/admin/app-versions/', '/api/v1/admin/app-versions', '/api/admin_app_versions/']:
                     if method_key in ['post', 'put']:
                         all_body = [

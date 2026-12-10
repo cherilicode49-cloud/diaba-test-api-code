@@ -173,6 +173,18 @@ class ProductDetailSerializer(serializers.ModelSerializer):
     phone_number = serializers.ReadOnlyField(source='vendor.phone_number')
     email = serializers.ReadOnlyField(source='vendor.email')
     vendor_country = serializers.ReadOnlyField(source='vendor.country')
+    country_of_origin_name = serializers.SerializerMethodField()
+    available_country_names = serializers.SerializerMethodField()
+    tags = serializers.SerializerMethodField()
+
+    def get_country_of_origin_name(self, obj):
+        return obj.country_of_origin.country_name if obj.country_of_origin else None
+
+    def get_available_country_names(self, obj):
+        return [c.name for c in obj.available_country.all() if c.name]
+
+    def get_tags(self, obj):
+        return [t.tag for t in obj.tag.all() if t.tag]
     
 
 

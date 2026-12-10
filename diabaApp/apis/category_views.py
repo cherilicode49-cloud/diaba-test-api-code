@@ -169,15 +169,84 @@ def category_status_update(request):
             return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status = 406)
 
 @csrf_exempt
+def _extract_request_params(request):
+    """Extract parameters from JSON body, POST form, and GET query string."""
+    params = {}
+    if request.method == 'POST' and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                params.update(parsed)
+        except Exception:
+            pass
+    for k, v in request.POST.items():
+        params.setdefault(k, v)
+    for k, v in request.GET.items():
+        params.setdefault(k, v)
+    return params
+
+
+def _paginate_if_requested(qs, params):
+    """
+    Paginate queryset when page/row params are provided; otherwise return full list
+    for backward compatibility with dropdown callers.
+    """
+    total_records = qs.count()
+    has_pagination = any(
+        params.get(k) not in [None, '', 'null']
+        for k in ('page_number', 'page', 'row_data', 'row_size', 'page_size')
+    )
+    if not has_pagination:
+        return qs, {
+            'total_records': total_records,
+            'current_page': 1,
+            'total_pages': 1 if total_records > 0 else 0,
+        }
+
+    try:
+        page_number = max(int(params.get('page_number') or params.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = max(int(params.get('row_data') or params.get('row_size') or params.get('page_size') or 10), 1)
+    except (ValueError, TypeError):
+        row_size = 10
+
+    last_row = row_size * page_number
+    first_row = last_row - row_size
+    total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 0
+    return qs[first_row:last_row], {
+        'total_records': total_records,
+        'current_page': page_number,
+        'total_pages': total_pages,
+    }
+
+
+@csrf_exempt
 def all_category_list(request):
+    params = _extract_request_params(request)
+    search = str(params.get('search_key') or params.get('search') or '').strip()
+    if search.lower() == 'null':
+        search = ''
+    status_filter = str(params.get('status') or '').strip()
+
     all_category = models.CategoryDetail.objects.all().order_by('-id')
-    serializer = CategoryDetailSerializer(all_category, many=True).data
+    if search:
+        all_category = all_category.filter(
+            Q(category__icontains=search) | Q(category_french__icontains=search)
+        )
+    if status_filter and status_filter.lower() not in ('all', 'null'):
+        all_category = all_category.filter(status__iexact=status_filter)
+
+    page_qs, meta = _paginate_if_requested(all_category, params)
+    serializer = CategoryDetailSerializer(page_qs, many=True).data
 
     res = {
-        'data': serializer 
+        'data': serializer,
+        **meta,
     }
     json_data = JSONRenderer().render(res)
-    return HttpResponse(json_data, content_type= 'application/json', status=200)
+    return HttpResponse(json_data, content_type='application/json', status=200)
 
 
 @csrf_exempt
@@ -358,15 +427,37 @@ def subcategory_status_update(request):
 
         
 @csrf_exempt
+@csrf_exempt
 def all_subcategory_list(request):
-    all_category = models.SubCategoryDetail.objects.all().order_by('-id')
-    serializer = SubCategoryDetailSerializer(all_category, many=True).data
+    params = _extract_request_params(request)
+    search = str(params.get('search_key') or params.get('search') or '').strip()
+    if search.lower() == 'null':
+        search = ''
+    status_filter = str(params.get('status') or '').strip()
+    category_id = params.get('category_id')
+
+    all_subcategory = models.SubCategoryDetail.objects.select_related('category').all().order_by('-id')
+    if category_id not in [None, '', 'null']:
+        all_subcategory = all_subcategory.filter(category_id=category_id)
+    if search:
+        all_subcategory = all_subcategory.filter(
+            Q(subcategory__icontains=search)
+            | Q(subcategory_french__icontains=search)
+            | Q(category__category__icontains=search)
+            | Q(category__category_french__icontains=search)
+        )
+    if status_filter and status_filter.lower() not in ('all', 'null'):
+        all_subcategory = all_subcategory.filter(status__iexact=status_filter)
+
+    page_qs, meta = _paginate_if_requested(all_subcategory, params)
+    serializer = SubCategoryDetailSerializer(page_qs, many=True).data
 
     res = {
-        'data': serializer 
+        'data': serializer,
+        **meta,
     }
     json_data = JSONRenderer().render(res)
-    return HttpResponse(json_data, content_type= 'application/json', status=200)
+    return HttpResponse(json_data, content_type='application/json', status=200)
 
 
 @csrf_exempt

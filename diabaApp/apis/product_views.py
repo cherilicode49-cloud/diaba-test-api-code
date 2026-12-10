@@ -4258,6 +4258,7 @@ def bulk_upload(request):
 
     sheet = workbook.active
     invalid_count = 0
+    invalid_rows = []
     new_workbook = Workbook()
     new_sheet = new_workbook.active
 
@@ -4490,6 +4491,12 @@ def bulk_upload(request):
 
         # -------- STATUS -------- #
         status = "Valid" if not list_reason else "Invalid"
+        if list_reason:
+            invalid_rows.append({
+                "row": row_index,
+                "product_name": str(product_name).strip() if product_name is not None else "",
+                "reasons": list_reason,
+            })
         color = "3d7d13" if status == "Valid" else "e39830"
 
         new_sheet[f"{letters[23]}{row_index}"] = status
@@ -4519,7 +4526,8 @@ def bulk_upload(request):
         "message": "File processed successfully",
         "invalid_count": invalid_count,
         "flag": "Valid" if invalid_count == 0 else "Invalid",
-        "link": link
+        "link": link,
+        "reasons": invalid_rows,
     }
 
     return HttpResponse(JSONRenderer().render(response_data), content_type='application/json')

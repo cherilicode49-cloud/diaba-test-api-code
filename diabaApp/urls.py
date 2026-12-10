@@ -58,6 +58,8 @@ urlpatterns = [
     path('api/web_customer_inquiry_list/', web_customer_inquiry_list, name='web_customer_inquiry_list'),
     path('api/web_container_request_create/', web_container_request_create, name='web_container_request_create'),
     path('api/web_customer_container_request_list/', web_customer_container_request_list, name='web_customer_container_request_list'),
+    path('api/web_wishlist_toggle/', web_wishlist_toggle, name='web_wishlist_toggle'),
+    path('api/web_customer_wishlist/', web_customer_wishlist, name='web_customer_wishlist'),
 
 
     path('api/app_dyanmic_setting_update/',app_dyanmic_setting_update, name='app_dyanmic_setting_update'), #done

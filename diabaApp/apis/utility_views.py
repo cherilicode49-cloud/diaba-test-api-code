@@ -111,243 +111,285 @@ def convert_product_french(request):
 
 
 
+def _guess_image_ext(img_url, content_type=""):
+    """Infer safe image file extension from URL or HTTP Content-Type."""
+    clean_url = str(img_url).split("?")[0].lower()
+    for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+        if clean_url.endswith(ext):
+            return ext
+    ct = (content_type or "").lower()
+    if "png" in ct:
+        return ".png"
+    if "webp" in ct:
+        return ".webp"
+    if "gif" in ct:
+        return ".gif"
+    return ".jpg"
+
+
 @csrf_exempt
 def download_image(img_url):
-    if img_url not in [None,'','null']:  
-        img_url = img_url.strip()
-        if img_url.startswith("http"):
-            response = requests.get(img_url)
-            if response.status_code == 200:
-                image_content = ContentFile(response.content)
-
-                print("image_content=-===-=-=--->",image_content)
-                return image_content
-            return None
+    if img_url in [None, '', 'null']:
+        return None
+    url_str = str(img_url).strip()
+    if not url_str.startswith(("http://", "https://")):
+        return None
+    try:
+        response = requests.get(url_str, timeout=15)
+        if response.status_code == 200 and response.content:
+            ext = _guess_image_ext(url_str, response.headers.get("Content-Type", ""))
+            return ContentFile(response.content, name=f"{uuid.uuid4().hex}{ext}")
+    except Exception:
         return None
     return None
 
 
 @csrf_exempt
 def bulk_import(request):
-    if request.method == "POST":
-        python_data={}
-        for i,j in request.FILES.items():
-            python_data.update({i:j})
-        
-        for i,j in request.POST.items():
-            python_data.update({i:j})
+    """
+    POST /api/bulk_import/
+    Unified cross-platform (Windows & Linux) multi-sheet Excel bulk product importer.
+    Reads the uploaded Excel workbook in-memory and returns per-row tracking metrics.
+    """
+    if request.method != "POST":
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'POST method required'}),
+            content_type='application/json',
+            status=405,
+        )
 
-        # print("python_data-=-=--bulk_import---->",python_data)
+    bulk_import_excel = (
+        request.FILES.get("bulk_import_excel")
+        or request.FILES.get("excel_file")
+        or request.FILES.get("file")
+    )
+    if bulk_import_excel in [None, '', 'null']:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'No Excel File Found or The File May be Corrupted'}),
+            content_type='application/json',
+            status=406,
+        )
 
-        bulk_import_excel = python_data.get("bulk_import_excel", None)
+    try:
+        file_bytes = bulk_import_excel.read()
+        workbook = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
+    except Exception as exc:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': f'Invalid Excel file: {exc}'}),
+            content_type='application/json',
+            status=400,
+        )
 
-        if bulk_import_excel not in [None,'','null']:
-            
-            workbook = openpyxl.load_workbook(bulk_import_excel)
+    if "product" not in workbook.sheetnames:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Missing required "product" sheet in Excel workbook.'}),
+            content_type='application/json',
+            status=400,
+        )
 
-            product_sheet = workbook["product"]
-            model_sheet = workbook["model"]
-            variant_sheet = workbook["variant"]
-            # vendor_sheet = workbook["vendor"]
-            otherspecification_sheet = workbook["otherspecification"]
+    product_sheet = workbook["product"]
 
+    from collections import defaultdict
+    specs_by_pid = defaultdict(list)
+    if "otherspecification" in workbook.sheetnames:
+        for spec_row in workbook["otherspecification"].iter_rows(min_row=2, values_only=True):
+            if not spec_row or not any(c is not None and str(c).strip() != "" for c in spec_row):
+                continue
+            padded = list(spec_row) + [None] * max(0, 5 - len(spec_row))
+            specs_by_pid[padded[0]].append(padded[:5])
 
-            for row in product_sheet.iter_rows(min_row=2, values_only=True):
-                (
-                    unique_product_id,
-                    product_name, 
-                    product_name_french,
-                    category, 
-                    subcategory, 
-                    super_subcategory, 
-                    country_of_origin,
-                    description, 
-                    description_french, 
-                    unit_of_measure, 
-                    material,
-                    length, 
-                    height, 
-                    width, 
-                    weight,
-                    color, 
-                    carton_length, 
-                    carton_width, 
-                    carton_height,
-                    carton_weight, 
-                    available_quantity, 
-                    quantity, 
-                    min_order_quantity,
-                    max_order_quantity, 
-                    product_image_1,
-                    product_image_2, 
-                    product_image_3, 
-                    product_image_4,
-                    price, 
-                    discount, 
-                    final_price, 
-                    shipping_via,
-                    refpro, 
-                    reuser,
-                    product_images,
-                ) = row
+    models_by_pid = defaultdict(list)
+    if "model" in workbook.sheetnames:
+        for m_row in workbook["model"].iter_rows(min_row=2, values_only=True):
+            if not m_row or not any(c is not None and str(c).strip() != "" for c in m_row):
+                continue
+            padded = list(m_row) + [None] * max(0, 6 - len(m_row))
+            models_by_pid[padded[0]].append(padded[:6])
 
+    variants_by_mid = defaultdict(list)
+    if "variant" in workbook.sheetnames:
+        for v_row in workbook["variant"].iter_rows(min_row=2, values_only=True):
+            if not v_row or not any(c is not None and str(c).strip() != "" for c in v_row):
+                continue
+            padded = list(v_row) + [None] * max(0, 5 - len(v_row))
+            variants_by_mid[padded[0]].append(padded[:5])
 
-                digits = "123456789"
-                random_number = ""
-                for i in range(3) :
-                    random_number += digits[math.floor(random.random() * 9)]
+    created_product_ids = []
+    errors = []
+
+    for row_idx, row in enumerate(product_sheet.iter_rows(min_row=2, values_only=True), start=2):
+        if not row or not any(c is not None and str(c).strip() != "" for c in row):
+            continue
+
+        padded = list(row) + [None] * max(0, 35 - len(row))
+        (
+            unique_product_id,
+            product_name,
+            product_name_french,
+            category,
+            subcategory,
+            super_subcategory,
+            country_of_origin,
+            description,
+            description_french,
+            unit_of_measure,
+            material,
+            length,
+            height,
+            width,
+            weight,
+            color,
+            carton_length,
+            carton_width,
+            carton_height,
+            carton_weight,
+            available_quantity,
+            quantity,
+            min_order_quantity,
+            max_order_quantity,
+            product_image_1,
+            product_image_2,
+            product_image_3,
+            product_image_4,
+            price,
+            discount,
+            final_price,
+            shipping_via,
+            refpro,
+            reuser,
+            product_images,
+        ) = padded[:35]
+
+        if not product_name or not str(product_name).strip():
+            errors.append({"row": row_idx, "product_name": None, "error": "product_name is required."})
+            continue
+
+        try:
+            with transaction.atomic():
+                random_number = "".join(str(random.randint(1, 9)) for _ in range(3))
 
                 category_name = ""
                 subcategory_name = ""
                 category_id = None
                 subcategory_id = None
-                country_of_origin = None
+                country_of_origin_id = None
 
+                if category and str(category).strip():
+                    cat_obj = models.CategoryDetail.objects.filter(category__iexact=str(category).strip()).first()
+                    if cat_obj:
+                        category_name = (cat_obj.category or "")[:3].upper()
+                        category_id = cat_obj.id
 
-                if models.CategoryDetail.objects.filter(category = category).exists():
-                    category_name = models.CategoryDetail.objects.filter(category = category).values_list('category', flat=True)[0][:3].upper()
-                    category_id = models.CategoryDetail.objects.filter(category = category).values_list('id', flat=True)[0]
-                if models.SubCategoryDetail.objects.filter(subcategory = subcategory).exists():
-                    subcategory_name = models.SubCategoryDetail.objects.filter(subcategory = subcategory).values_list('subcategory', flat=True)[0][:3].upper()
-                    subcategory_id = models.SubCategoryDetail.objects.filter(subcategory = subcategory).values_list('id', flat=True)[0]
-                if models.SuperSubCategoryDetail.objects.filter(super_subcategory = super_subcategory).exists():
-                    super_subcategory_id = models.SuperSubCategoryDetail.objects.filter(super_subcategory = super_subcategory).values_list('id', flat=True)[0]
-                if models.Country.objects.filter(country_name = country_of_origin).exists():
-                    country_of_origin = models.SubCategoryDetail.objects.filter(country_name = country_of_origin).values_list('id', flat=True)[0]
-                
-                product_name_data = (product_name)[:3].upper()
-                product_code =  category_name+'_'+subcategory_name+ '_'+ product_name_data + '_' + random_number
-                # print(product_code, 'product_codeproduct_code')
+                if subcategory and str(subcategory).strip():
+                    sub_obj = models.SubCategoryDetail.objects.filter(subcategory__iexact=str(subcategory).strip()).first()
+                    if sub_obj:
+                        subcategory_name = (sub_obj.subcategory or "")[:3].upper()
+                        subcategory_id = sub_obj.id
+
+                if country_of_origin and str(country_of_origin).strip():
+                    country_obj = models.Country.objects.filter(
+                        country_name__iexact=str(country_of_origin).strip()
+                    ).first()
+                    if country_obj:
+                        country_of_origin_id = country_obj.id
+
+                product_name_str = str(product_name).strip()
+                product_name_data = product_name_str[:3].upper()
+                product_code = f"{category_name}_{subcategory_name}_{product_name_data}_{random_number}"
 
                 product_create = models.ProductDetail.objects.create(
-                    product_name = product_name,
-                    product_name_french = product_name_french,
-                    product_code = product_code,
-                    category_id = category_id,
-                    subcategory_id = subcategory_id,
-                    super_subcategory_id = super_subcategory_id,
-                    country_of_origin_id = country_of_origin,
-                    description = description,
-                    description_french = description_french,
-                    unit_of_measure = unit_of_measure,
-                    material = material,
-                    length = length,
-                    height = height,
-                    width = width,
-                    weight = weight,
-                    carton_length = carton_length,
-                    carton_width = carton_width,
-                    carton_height = carton_height,
-                    carton_weight = carton_weight,
-                    available_quantity = available_quantity,
-                    quantity = quantity,
-                    color = color,
-                    min_order_quantity = min_order_quantity,
-                    max_order_quantity = max_order_quantity,
-                    product_image_1 = download_image(product_image_1),
-                    product_image_2 = download_image(product_image_2),
-                    product_image_3 = download_image(product_image_3),
-                    product_image_4 = download_image(product_image_4),
-                    # price = price,
-                    discount = discount,
-                    final_price = final_price,
-                    status = 'Inactive',
-                    product_verification = 'Approved',
-                    shipping_via = shipping_via,
-                    refpro = refpro,
-                    reuser = reuser,
+                    product_name=product_name_str,
+                    product_name_french=product_name_french,
+                    product_code=product_code,
+                    category_id=category_id,
+                    subcategory_id=subcategory_id,
+                    country_of_origin_id=country_of_origin_id,
+                    description=description,
+                    description_french=description_french,
+                    unit_of_measure=unit_of_measure,
+                    material=material,
+                    length=length,
+                    height=height,
+                    width=width,
+                    weight=weight,
+                    carton_length=carton_length,
+                    carton_width=carton_width,
+                    carton_height=carton_height,
+                    carton_weight=carton_weight,
+                    available_quantity=available_quantity,
+                    quantity=quantity,
+                    color=color,
+                    min_order_quantity=min_order_quantity,
+                    max_order_quantity=max_order_quantity,
+                    product_image_1=download_image(product_image_1),
+                    product_image_2=download_image(product_image_2),
+                    product_image_3=download_image(product_image_3),
+                    product_image_4=download_image(product_image_4),
+                    price=price,
+                    discount=discount,
+                    final_price=final_price,
+                    status='Inactive',
+                    product_verification='Approved',
+                    shipping_via=shipping_via,
+                    refpro=refpro,
+                    reuser=reuser,
                 )
-                product_create.save()
 
                 if product_images:
-                    image_urls = product_images.split(",")
-                    for img_url in image_urls:
-                        img_url = img_url.strip()
-                        if img_url.startswith("http"):
-                            response = requests.get(img_url)
-                            if response.status_code == 200:
-                                image_content = ContentFile(response.content)
-                                
-                                models.ProductImage.objects.create(
-                                    product_id=product_create.id,
-                                    image=image_content,
-                                )
+                    for img_url in str(product_images).split(","):
+                        img_file = download_image(img_url)
+                        if img_file:
+                            models.ProductImage.objects.create(
+                                product_id=product_create.id,
+                                image=img_file,
+                            )
 
+                for _, key, key_french, value, value_french in specs_by_pid.get(unique_product_id, []):
+                    models.ProductOtherSpecification.objects.create(
+                        product_id=product_create.id,
+                        key=key,
+                        key_french=key_french,
+                        value=value,
+                        value_french=value_french,
+                    )
 
-                for specification_row in otherspecification_sheet.iter_rows(min_row=2, values_only=True):
-                    (
-                        unique_product_id_for_specification,
-                        key,
-                        key_french, 
-                        value,
-                        value_french, 
-                    ) = specification_row
-
-
-                    if unique_product_id == unique_product_id_for_specification:
-
-                        product_specification = models.ProductOtherSpecification.objects.create(
-                            product_id = product_create.id,
-                            key = key,
-                            key_french = key_french,
-                            value = value,
-                            value_french = value_french,
-                        ).save()
-
-                
-                for model_row in model_sheet.iter_rows(min_row=2, values_only=True):
-                    (
-                        unique_product_id_for_model,
-                        unique_model_id,
-                        model_name,
-                        model_name_french, 
-                        model_image,
-                        status,
-                    ) = model_row
-
-                    if unique_product_id == unique_product_id_for_model:
-                        product_model = models.ProductModel.objects.create(
-                            product_id = product_create.id,
-                            model_name = model_name,
-                            model_name_french = model_name_french,
-                            model_image = download_image(model_image),
-                            status = status,
+                for _, unique_model_id, model_name, model_name_french, model_image, m_status in models_by_pid.get(unique_product_id, []):
+                    product_model = models.ProductModel.objects.create(
+                        product_id=product_create.id,
+                        model_name=model_name,
+                        model_name_french=model_name_french,
+                        model_image=download_image(model_image),
+                        status=m_status or 'Active',
+                    )
+                    for _, v_name, v_name_french, v_image, v_price in variants_by_mid.get(unique_model_id, []):
+                        models.ProductModelVariant.objects.create(
+                            product_id=product_create.id,
+                            model_id=product_model.id,
+                            name=v_name,
+                            name_french=v_name_french,
+                            image=download_image(v_image),
+                            price=v_price,
+                            variant_verification='Approved',
+                            status='Active',
                         )
-                        product_model.save()
 
+                created_product_ids.append(product_create.id)
+        except Exception as row_exc:
+            errors.append({
+                "row": row_idx,
+                "product_name": product_name_str,
+                "error": str(row_exc),
+            })
 
-                        for model_row in variant_sheet.iter_rows(min_row=2, values_only=True):
-                            (
-                                unique_model_id_for_variant,
-                                name,
-                                name_french,
-                                image,
-                                price,
-                            ) = model_row
-
-                            if unique_model_id_for_variant == unique_model_id:
-
-                                model_variant = models.ProductModelVariant.objects.create(
-                                    product_id = product_create.id,
-                                    model_id = product_model.id,
-                                    name = name,
-                                    name_french = name_french,
-                                    image = download_image(image),
-                                    price = price,
-                                    variant_verification = 'Approved',
-                                    status = 'Active'
-                                ).save()
-
-
-            res = {
-                'message':'Bulk Import Successfull'
-            }
-            return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status = 200)
-        else:
-            res={
-                'message':'No Excel File Found or The File May be Corrupted'
-            }
-            return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status = 406)
+    res = {
+        'status': len(errors) == 0,
+        'message': 'Bulk Import Successfull' if not errors else 'Bulk Import Completed With Errors',
+        'created_count': len(created_product_ids),
+        'failed_count': len(errors),
+        'created_product_ids': created_product_ids,
+        'errors': errors,
+    }
+    return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
 
 
 def send_sms(login, api_key, token, subject, signature, recipient, content,base_url="https://api.orangesmspro.sn:8443/api", verify_ssl=False):

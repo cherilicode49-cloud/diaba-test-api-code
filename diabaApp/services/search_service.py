@@ -131,9 +131,9 @@ def expand_search_terms(search_text):
     broad_groups = []
     for w in meaningful:
         collapsed = re.sub(r"(.)\1+", r"\1", w)
-        variants = set()
-        for base in (w, collapsed):
-            variants.update(_stem_word(base))
+        variants = set(_stem_word(w))
+        if len(collapsed) >= 3 and collapsed != w:
+            variants.update(_stem_word(collapsed))
 
         direct_expanded = set(variants)
         for v in variants:
