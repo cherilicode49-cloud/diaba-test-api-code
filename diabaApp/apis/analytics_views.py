@@ -885,3 +885,572 @@ def customer_recent_registered_list_analysis(request):
             "recent_customers": list(recent_customers)
         }
         return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status = 200)
+
+
+# ==============================================================================
+# ADMIN ANALYTICS DASHBOARD APIS (JWT Admin Authenticated)
+# ==============================================================================
+
+def _parse_analytics_period(request):
+    """Extract period ('24h', '7d', 'month', 'year') from JSON body, POST, or GET."""
+    period = '7d'
+    if request.method == 'POST' and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict) and parsed.get('period'):
+                period = str(parsed['period']).strip().lower()
+        except Exception:
+            pass
+    elif request.GET.get('period'):
+        period = str(request.GET.get('period')).strip().lower()
+    if period not in ('24h', '7d', 'month', 'year'):
+        period = '7d'
+    return period
+
+
+def _calc_growth_pct(current_val, previous_val):
+    """Format period-over-period percentage growth string like '+24.8%'."""
+    if not previous_val:
+        return '+100.0%' if current_val > 0 else '+0.0%'
+    pct = ((current_val - previous_val) / float(previous_val)) * 100.0
+    sign = '+' if pct >= 0 else ''
+    return f"{sign}{round(pct, 1)}%"
+
+
+def _safe_float(val):
+    try:
+        return float(str(val).replace(',', '').strip())
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def _humanize_time_ago(dt, now):
+    """Convert a datetime into a concise relative string like '11 mins ago'."""
+    if not dt:
+        return ""
+    if dt.tzinfo is not None and now.tzinfo is None:
+        dt = dt.replace(tzinfo=None)
+    elif dt.tzinfo is None and now.tzinfo is not None:
+        now = now.replace(tzinfo=None)
+    diff_sec = max(int((now - dt).total_seconds()), 0)
+    if diff_sec < 60:
+        return f"{diff_sec} secs ago"
+    mins = diff_sec // 60
+    if mins < 60:
+        return f"{mins} min{'s' if mins != 1 else ''} ago"
+    hours = mins // 60
+    if hours < 24:
+        return f"{hours} hour{'s' if hours != 1 else ''} ago"
+    days = hours // 24
+    return f"{days} day{'s' if days != 1 else ''} ago"
+
+
+def _build_period_buckets(period, now):
+    """Return (start_dt, ordered_labels, bucket_mapper) for 24h / 7d / month / year."""
+    if period == '24h':
+        start_dt = now - timedelta(hours=24)
+        labels = ["00:00", "04:00", "08:00", "12:00", "16:00", "20:00"]
+        def mapper(dt):
+            return f"{(dt.hour // 4) * 4:02d}:00"
+        return start_dt, labels, mapper
+
+    if period == 'month':
+        start_dt = now - timedelta(days=28)
+        labels = ["Week 1", "Week 2", "Week 3", "Week 4"]
+        def mapper(dt):
+            days_ago = max((now.date() - dt.date()).days, 0)
+            week_idx = min(3 - (days_ago // 7), 3)
+            return f"Week {max(week_idx + 1, 1)}"
+        return start_dt, labels, mapper
+
+    if period == 'year':
+        start_dt = now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+        labels = [calendar.month_abbr[m] for m in range(1, 13)]
+        def mapper(dt):
+            return calendar.month_abbr[dt.month]
+        return start_dt, labels, mapper
+
+    # Default '7d'
+    start_dt = (now - timedelta(days=6)).replace(hour=0, minute=0, second=0, microsecond=0)
+    labels = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    def mapper(dt):
+        return labels[dt.weekday()]
+    return start_dt, labels, mapper
+
+
+def _parse_vendor_dt(v):
+    """Resolve VendorDetail creation datetime from created_at_datetime or created_at string."""
+    if v.created_at_datetime:
+        return v.created_at_datetime
+    if v.created_at:
+        for fmt in ('%Y-%m-%d, %H:%M:%S', '%Y-%m-%d %H:%M:%S', '%Y-%m-%d'):
+            try:
+                return datetime.strptime(str(v.created_at).strip()[:19], fmt)
+            except Exception:
+                continue
+    return None
+
+
+@csrf_exempt
+@admin_token_required
+def admin_dashboard_stats(request):
+    """
+    GET /api/admin/dashboard/stats/
+    Powers the 5 top KPI stat cards on the admin analytics dashboard.
+    """
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    from django.utils import timezone as dj_tz
+    now = dj_tz.now()
+    d30 = now - timedelta(days=30)
+    d60 = now - timedelta(days=60)
+
+    # 1. Revenue & YiwuGo vs Manual share
+    valid_orders = models.OrderDetail.objects.filter(is_deleted=False).exclude(order_status__iexact='failed')
+    rev_agg = valid_orders.aggregate(
+        total_rev=Coalesce(Sum('total_price'), Value(0)),
+        rev_curr_30=Coalesce(Sum('total_price', filter=Q(created_at__gte=d30)), Value(0)),
+        rev_prev_30=Coalesce(Sum('total_price', filter=Q(created_at__gte=d60, created_at__lt=d30)), Value(0)),
+    )
+    total_revenue_val = int(rev_agg['total_rev'] or 0)
+    rev_growth = _calc_growth_pct(rev_agg['rev_curr_30'] or 0, rev_agg['rev_prev_30'] or 0)
+
+    # YiwuGo vs Manual+Bulk revenue share from ProductOrderDetail
+    yiwu_prod_q = (
+        Q(product__product_added_from__iexact='yuwi_go')
+        | Q(product__product_added_from__iexact='yiwu_go')
+        | Q(product__status__iexact='yuwi_go')
+        | Q(product__status__iexact='yiwu_go')
+    )
+    yiwu_rev = 0.0
+    manual_rev = 0.0
+    for row in models.ProductOrderDetail.objects.filter(order__is_deleted=False).exclude(
+        order__order_status__iexact='failed'
+    ).values(
+        'total_price',
+        'product__product_added_from',
+        'product__status',
+    ):
+        amt = _safe_float(row['total_price'])
+        src = str(row['product__product_added_from'] or '').lower()
+        st = str(row['product__status'] or '').lower()
+        if src in ('yuwi_go', 'yiwu_go') or st in ('yuwi_go', 'yiwu_go'):
+            yiwu_rev += amt
+        else:
+            manual_rev += amt
+    split_total = yiwu_rev + manual_rev
+    yiwugo_share = round((yiwu_rev / split_total) * 100) if split_total > 0 else 0
+    manual_share = (100 - yiwugo_share) if split_total > 0 else 0
+
+    # 2. Products
+    prod_agg = models.ProductDetail.objects.filter(is_deleted=False).aggregate(
+        total=Count('id'),
+        yiwugo=Count('id', filter=Q(product_added_from__iexact='yuwi_go') | Q(product_added_from__iexact='yiwu_go') | Q(status__iexact='yuwi_go') | Q(status__iexact='yiwu_go')),
+        bulk=Count('id', filter=Q(status__iexact='bulk') | Q(product_added_from__iexact='bulk')),
+    )
+    p_total = prod_agg['total'] or 0
+    p_yiwugo = prod_agg['yiwugo'] or 0
+    p_bulk = prod_agg['bulk'] or 0
+    p_manual = max(p_total - p_yiwugo - p_bulk, 0)
+
+    # 3. Vendors
+    vend_agg = models.VendorDetail.objects.aggregate(
+        total=Count('id'),
+        verified=Count('id', filter=Q(is_verify__iexact='approved') | Q(is_verify__iexact='verified')),
+        pending=Count('id', filter=Q(is_verify__iexact='pending')),
+        curr_30=Count('id', filter=Q(created_at_datetime__gte=d30)),
+        prev_30=Count('id', filter=Q(created_at_datetime__gte=d60, created_at_datetime__lt=d30)),
+    )
+    vend_growth = _calc_growth_pct(vend_agg['curr_30'] or 0, vend_agg['prev_30'] or 0)
+
+    # 4. Customers
+    cust_agg = models.CustomerDetail.objects.filter(is_deleted=False).aggregate(
+        total=Count('id'),
+        curr_30=Count('id', filter=Q(created_at_datetime__gte=d30)),
+        prev_30=Count('id', filter=Q(created_at_datetime__gte=d60, created_at_datetime__lt=d30)),
+    )
+    active_cust_30d = models.CustomerDetail.objects.filter(
+        is_deleted=False
+    ).filter(
+        Q(created_at_datetime__gte=d30)
+        | Q(orderdetail__created_at__gte=d30, orderdetail__is_deleted=False)
+        | Q(user_activities__created_at__gte=d30)
+    ).distinct().count()
+    cust_growth = _calc_growth_pct(cust_agg['curr_30'] or 0, cust_agg['prev_30'] or 0)
+
+    # 5. Orders
+    ord_agg = models.OrderDetail.objects.filter(is_deleted=False).aggregate(
+        total=Count('id'),
+        completed=Count('id', filter=Q(order_status__iexact='Completed')),
+        pending=Count('id', filter=Q(order_status__iexact='pending')),
+        in_progress=Count('id', filter=Q(order_status__iexact='In Progress')),
+    )
+
+    res = {
+        "total_revenue": {
+            "value": total_revenue_val,
+            "currency": "XOF",
+            "growth": rev_growth,
+            "yiwugo_share": yiwugo_share,
+            "manual_share": manual_share,
+        },
+        "total_products": {
+            "total": p_total,
+            "manual": p_manual,
+            "bulk": p_bulk,
+            "yiwugo": p_yiwugo,
+        },
+        "total_vendors": {
+            "total": vend_agg['total'] or 0,
+            "verified": vend_agg['verified'] or 0,
+            "pending": vend_agg['pending'] or 0,
+            "growth": vend_growth,
+        },
+        "total_customers": {
+            "total": cust_agg['total'] or 0,
+            "active_30d": active_cust_30d,
+            "growth": cust_growth,
+        },
+        "total_orders": {
+            "total": ord_agg['total'] or 0,
+            "completed": ord_agg['completed'] or 0,
+            "pending": ord_agg['pending'] or 0,
+            "in_progress": ord_agg['in_progress'] or 0,
+        },
+    }
+    return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
+
+
+@csrf_exempt
+@admin_token_required
+def admin_dashboard_products_graph(request):
+    """
+    POST /api/admin/dashboard/products-graph/
+    Request: { "period": "24h" | "7d" | "month" | "year" }
+    Response: [{ "label": "Mon", "yiwugo": 95, "manual_bulk": 62 }, ...]
+    """
+    if request.method not in ('POST', 'GET'):
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    from django.utils import timezone as dj_tz
+    now = dj_tz.now()
+    period = _parse_analytics_period(request)
+    start_dt, labels, mapper = _build_period_buckets(period, now)
+
+    buckets = {lbl: {"label": lbl, "yiwugo": 0, "manual_bulk": 0} for lbl in labels}
+    rows = models.ProductDetail.objects.filter(
+        is_deleted=False, created_at__gte=start_dt
+    ).values('created_at', 'product_added_from', 'status')
+
+    for r in rows:
+        dt = r['created_at']
+        if not dt:
+            continue
+        lbl = mapper(dt)
+        if lbl not in buckets:
+            continue
+        src = str(r['product_added_from'] or '').lower()
+        st = str(r['status'] or '').lower()
+        if src in ('yuwi_go', 'yiwu_go') or st in ('yuwi_go', 'yiwu_go'):
+            buckets[lbl]["yiwugo"] += 1
+        else:
+            buckets[lbl]["manual_bulk"] += 1
+
+    return HttpResponse(JSONRenderer().render([buckets[lbl] for lbl in labels]), content_type='application/json', status=200)
+
+
+@csrf_exempt
+@admin_token_required
+def admin_dashboard_orders_graph(request):
+    """
+    POST /api/admin/dashboard/orders-graph/
+    Request: { "period": "24h" | "7d" | "month" | "year" }
+    Response: [{ "label": "Mon", "orders": 240, "revenue": 1120000 }, ...]
+    """
+    if request.method not in ('POST', 'GET'):
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    from django.utils import timezone as dj_tz
+    now = dj_tz.now()
+    period = _parse_analytics_period(request)
+    start_dt, labels, mapper = _build_period_buckets(period, now)
+
+    buckets = {lbl: {"label": lbl, "orders": 0, "revenue": 0} for lbl in labels}
+    rows = models.OrderDetail.objects.filter(
+        is_deleted=False, created_at__gte=start_dt
+    ).values('created_at', 'total_price', 'order_status')
+
+    for r in rows:
+        dt = r['created_at']
+        if not dt:
+            continue
+        lbl = mapper(dt)
+        if lbl not in buckets:
+            continue
+        buckets[lbl]["orders"] += 1
+        if str(r['order_status'] or '').lower() != 'failed':
+            buckets[lbl]["revenue"] += int(r['total_price'] or 0)
+
+    return HttpResponse(JSONRenderer().render([buckets[lbl] for lbl in labels]), content_type='application/json', status=200)
+
+
+@csrf_exempt
+@admin_token_required
+def admin_dashboard_customers_graph(request):
+    """
+    POST /api/admin/dashboard/customers-graph/
+    Request: { "period": "24h" | "7d" | "month" | "year" }
+    Response: [{ "label": "Mon", "customers": 48 }, ...]
+    """
+    if request.method not in ('POST', 'GET'):
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    from django.utils import timezone as dj_tz
+    now = dj_tz.now()
+    period = _parse_analytics_period(request)
+    start_dt, labels, mapper = _build_period_buckets(period, now)
+
+    buckets = {lbl: {"label": lbl, "customers": 0} for lbl in labels}
+    rows = models.CustomerDetail.objects.filter(
+        is_deleted=False, created_at_datetime__gte=start_dt
+    ).values('created_at_datetime')
+
+    for r in rows:
+        dt = r['created_at_datetime']
+        if not dt:
+            continue
+        lbl = mapper(dt)
+        if lbl in buckets:
+            buckets[lbl]["customers"] += 1
+
+    return HttpResponse(JSONRenderer().render([buckets[lbl] for lbl in labels]), content_type='application/json', status=200)
+
+
+@csrf_exempt
+@admin_token_required
+def admin_dashboard_vendors_graph(request):
+    """
+    POST /api/admin/dashboard/vendors-graph/
+    Request: { "period": "24h" | "7d" | "month" | "year" }
+    Response: [{ "label": "Mon", "new_vendors": 8, "active_vendors": 112 }, ...]
+    """
+    if request.method not in ('POST', 'GET'):
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    from django.utils import timezone as dj_tz
+    now = dj_tz.now()
+    period = _parse_analytics_period(request)
+    start_dt, labels, mapper = _build_period_buckets(period, now)
+
+    buckets = {lbl: {"label": lbl, "new_vendors": 0, "active_vendors": 0} for lbl in labels}
+    start_naive = start_dt.replace(tzinfo=None)
+
+    for v in models.VendorDetail.objects.all():
+        dt = _parse_vendor_dt(v)
+        if dt:
+            dt_cmp = dt.replace(tzinfo=None) if dt.tzinfo is not None else dt
+            if dt_cmp >= start_naive:
+                lbl = mapper(dt_cmp)
+                if lbl in buckets:
+                    buckets[lbl]["new_vendors"] += 1
+
+        if str(v.status or '').lower() == 'active' and v.lastLoginDate:
+            login_dt = None
+            for fmt in ('%Y-%m-%d, %H:%M:%S', '%Y-%m-%d %H:%M:%S', '%Y-%m-%d'):
+                try:
+                    login_dt = datetime.strptime(str(v.lastLoginDate).strip()[:19], fmt)
+                    break
+                except Exception:
+                    continue
+            if login_dt and login_dt >= start_naive:
+                lbl = mapper(login_dt)
+                if lbl in buckets:
+                    buckets[lbl]["active_vendors"] += 1
+
+    return HttpResponse(JSONRenderer().render([buckets[lbl] for lbl in labels]), content_type='application/json', status=200)
+
+
+@csrf_exempt
+@admin_token_required
+def admin_dashboard_overview_lists(request):
+    """
+    GET /api/admin/dashboard/overview-lists/
+    Powers Row 3 (Top 7 Vendors, Sales Ratio Donut, Order Status Breakdown)
+    and Row 4 (Top 5 Categories, Last 5 Orders, Last 5 Chat Issues).
+    """
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Method not allowed'}), content_type='application/json', status=405)
+
+    from collections import defaultdict
+    from django.utils import timezone as dj_tz
+    now = dj_tz.now()
+
+    # 1. Top 7 Vendors (aggregated from VendorOrderDetail + ProductDetail counts)
+    prod_counts = dict(
+        models.ProductDetail.objects.filter(is_deleted=False, vendor__isnull=False)
+        .values('vendor_id')
+        .annotate(c=Count('id'))
+        .values_list('vendor_id', 'c')
+    )
+    vendor_stats = defaultdict(lambda: {"orders": set(), "revenue": 0.0})
+    total_vendor_rev = 0.0
+    for vo in models.VendorOrderDetail.objects.filter(
+        vendor__isnull=False, order__is_deleted=False
+    ).exclude(order__order_status__iexact='failed').values(
+        'vendor_id', 'order_id', 'variant__total_price', 'variant__total_vendor_price'
+    ):
+        vid = vo['vendor_id']
+        amt = _safe_float(vo['variant__total_price']) or _safe_float(vo['variant__total_vendor_price'])
+        if vo['order_id']:
+            vendor_stats[vid]["orders"].add(vo['order_id'])
+        vendor_stats[vid]["revenue"] += amt
+        total_vendor_rev += amt
+
+    sorted_vids = sorted(vendor_stats.keys(), key=lambda vid: vendor_stats[vid]["revenue"], reverse=True)[:7]
+    vendor_objs = {v.id: v for v in models.VendorDetail.objects.filter(id__in=sorted_vids)}
+    top_vendors = []
+    for idx, vid in enumerate(sorted_vids, start=1):
+        v = vendor_objs.get(vid)
+        rev = vendor_stats[vid]["revenue"]
+        loc_parts = [p for p in [getattr(v, 'city', None), getattr(v, 'country', None)] if p]
+        top_vendors.append({
+            "rank": idx,
+            "name": (v.company_name or v.vendor_name or f"Vendor #{vid}") if v else f"Vendor #{vid}",
+            "location": ", ".join(loc_parts) if loc_parts else "N/A",
+            "products": prod_counts.get(vid, 0),
+            "orders": len(vendor_stats[vid]["orders"]),
+            "revenue": round(rev),
+            "share": round((rev / total_vendor_rev) * 100, 1) if total_vendor_rev > 0 else 0.0,
+        })
+
+    # 2. Sales Ratio Donut & Top 5 Categories (single pass over ProductOrderDetail)
+    yiwu_amt = 0.0
+    manual_amt = 0.0
+    yiwu_orders = set()
+    manual_orders = set()
+    cat_stats = defaultdict(lambda: {"orders": set(), "revenue": 0.0})
+    total_cat_rev = 0.0
+
+    for item in models.ProductOrderDetail.objects.filter(
+        order__is_deleted=False
+    ).exclude(order__order_status__iexact='failed').values(
+        'order_id',
+        'total_price',
+        'product__product_added_from',
+        'product__status',
+        'product__category__category',
+    ):
+        amt = _safe_float(item['total_price'])
+        src = str(item['product__product_added_from'] or '').lower()
+        st = str(item['product__status'] or '').lower()
+        if src in ('yuwi_go', 'yiwu_go') or st in ('yuwi_go', 'yiwu_go'):
+            yiwu_amt += amt
+            if item['order_id']:
+                yiwu_orders.add(item['order_id'])
+        else:
+            manual_amt += amt
+            if item['order_id']:
+                manual_orders.add(item['order_id'])
+
+        cat_name = item['product__category__category'] or 'Uncategorized'
+        if item['order_id']:
+            cat_stats[cat_name]["orders"].add(item['order_id'])
+        cat_stats[cat_name]["revenue"] += amt
+        total_cat_rev += amt
+
+    sales_total = yiwu_amt + manual_amt
+    yiwu_pct = round((yiwu_amt / sales_total) * 100) if sales_total > 0 else 0
+    manual_pct = (100 - yiwu_pct) if sales_total > 0 else 0
+    sales_ratio = [
+        {"name": "YiwuGo Products", "value": yiwu_pct, "amount": round(yiwu_amt), "orders": len(yiwu_orders)},
+        {"name": "Manual + Bulk Products", "value": manual_pct, "amount": round(manual_amt), "orders": len(manual_orders)},
+    ]
+
+    sorted_cats = sorted(cat_stats.items(), key=lambda kv: kv[1]["revenue"], reverse=True)[:5]
+    top_categories = [
+        {
+            "name": cname,
+            "orders": len(cdata["orders"]),
+            "revenue": round(cdata["revenue"]),
+            "share": round((cdata["revenue"] / total_cat_rev) * 100) if total_cat_rev > 0 else 0,
+        }
+        for cname, cdata in sorted_cats
+    ]
+
+    # 3. Order Status Breakdown
+    ord_qs = models.OrderDetail.objects.filter(is_deleted=False)
+    status_agg = ord_qs.aggregate(
+        total=Count('id'),
+        completed=Count('id', filter=Q(order_status__iexact='Completed')),
+        in_progress=Count('id', filter=Q(order_status__iexact='In Progress')),
+        confirmed=Count('id', filter=(Q(status__iexact='completed') | Q(status__iexact='pending', payment_type__in=['cash', 'bank transfer'])) & Q(order_status__iexact='pending')),
+        pending=Count('id', filter=Q(order_status__iexact='pending')),
+        failed=Count('id', filter=Q(order_status__iexact='failed')),
+    )
+    total_ord = status_agg['total'] or 0
+    raw_statuses = [
+        ("Completed", status_agg['completed'] or 0),
+        ("In Progress", status_agg['in_progress'] or 0),
+        ("Confirmed", status_agg['confirmed'] or 0),
+        ("Pending", max((status_agg['pending'] or 0) - (status_agg['confirmed'] or 0), 0)),
+        ("Failed", status_agg['failed'] or 0),
+    ]
+    order_status_breakdown = [
+        {
+            "label": lbl,
+            "count": cnt,
+            "percentage": round((cnt / total_ord) * 100) if total_ord > 0 else 0,
+        }
+        for lbl, cnt in raw_statuses
+    ]
+
+    # 4. Last 5 Orders
+    last_orders = []
+    for o in ord_qs.select_related('customer').order_by('-id')[:5]:
+        cust_name = (o.customer.name or o.customer.mobileNumber) if o.customer else "Guest"
+        last_orders.append({
+            "order_id": f"#{o.order_id}" if o.order_id and not str(o.order_id).startswith('#') else (o.order_id or f"#ORD-{o.id}"),
+            "customer": cust_name or "Customer",
+            "amount": int(o.total_price or 0),
+            "currency": o.currency or "XOF",
+            "status": o.order_status or o.status or "Pending",
+            "time": _humanize_time_ago(o.created_at, now),
+        })
+
+    # 5. Last 5 Chat Issues
+    recent_rooms = list(
+        models.ChatRoom.objects.select_related('user', 'chat_agent').order_by('-updated_at', '-id')[:5]
+    )
+    room_ids = [r.id for r in recent_rooms]
+    latest_msg_by_room = {}
+    if room_ids:
+        for msg in models.ChatConversion.objects.filter(
+            room_id__in=room_ids, is_deleted=False
+        ).order_by('room_id', '-id'):
+            if msg.room_id not in latest_msg_by_room:
+                latest_msg_by_room[msg.room_id] = msg.message or msg.message_french or ""
+
+    last_chat_issues = []
+    for r in recent_rooms:
+        is_closed = str(r.is_resolved or '').strip().lower() in ('true', '1', 'yes', 'closed', 'resolved') or str(r.status or '').strip().lower() == 'closed'
+        cust_name = (r.user.name or r.user.mobileNumber) if r.user else "Customer"
+        agent_name = r.chat_agent.name if r.chat_agent else "Unassigned"
+        issue_text = r.note or latest_msg_by_room.get(r.id) or "Customer inquiry"
+        last_chat_issues.append({
+            "id": r.id,
+            "customer": cust_name or "Customer",
+            "issue": issue_text[:120],
+            "agent": agent_name or "Unassigned",
+            "status": "Closed" if is_closed else "Open",
+        })
+
+    res = {
+        "top_vendors": top_vendors,
+        "sales_ratio": sales_ratio,
+        "order_status_breakdown": order_status_breakdown,
+        "top_categories": top_categories,
+        "last_orders": last_orders,
+        "last_chat_issues": last_chat_issues,
+    }
+    return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)

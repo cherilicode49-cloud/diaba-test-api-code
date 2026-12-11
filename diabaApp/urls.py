@@ -682,6 +682,12 @@ urlpatterns = [
     path('api/admin/export_customer_list/', export_customer_list, name='admin_export_customer_list'),
     path('api/admin/export_vendor_list/', export_vendor_list, name='admin_export_vendor_list'),
     path('api/admin/export_product_inquiry_list/', export_product_inquiry_list, name='admin_export_product_inquiry_list'),
+    path('api/admin/dashboard/stats/', admin_dashboard_stats, name='admin_dashboard_stats'),
+    path('api/admin/dashboard/products-graph/', admin_dashboard_products_graph, name='admin_dashboard_products_graph'),
+    path('api/admin/dashboard/orders-graph/', admin_dashboard_orders_graph, name='admin_dashboard_orders_graph'),
+    path('api/admin/dashboard/customers-graph/', admin_dashboard_customers_graph, name='admin_dashboard_customers_graph'),
+    path('api/admin/dashboard/vendors-graph/', admin_dashboard_vendors_graph, name='admin_dashboard_vendors_graph'),
+    path('api/admin/dashboard/overview-lists/', admin_dashboard_overview_lists, name='admin_dashboard_overview_lists'),
 
 ]+static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
 

@@ -43,6 +43,12 @@ TOKEN_REQUIRED_PATHS = {
     '/api/chat_agent_password_change/',
     '/api/chat_agent_activity_track/',
     '/api/chat_agent_activity_list/',
+    '/api/admin/dashboard/stats/',
+    '/api/admin/dashboard/products-graph/',
+    '/api/admin/dashboard/orders-graph/',
+    '/api/admin/dashboard/customers-graph/',
+    '/api/admin/dashboard/vendors-graph/',
+    '/api/admin/dashboard/overview-lists/',
     # Orders & Payments
     '/api/order_create/',
     '/api/order_create_wave_orange/',
@@ -1216,6 +1222,13 @@ def build_openapi_spec(base_url=""):
                     all_body = ['new_password', 'confirm_password', 'current_password']
                 if path == '/api/vendor_activity_track/':
                     all_body = ['action_type', 'product_id', 'product_name', 'search_keyword', 'category_name', 'device_id', 'device_type', 'country', 'metadata']
+                if path in [
+                    '/api/admin/dashboard/products-graph/',
+                    '/api/admin/dashboard/orders-graph/',
+                    '/api/admin/dashboard/customers-graph/',
+                    '/api/admin/dashboard/vendors-graph/',
+                ]:
+                    all_body = ['period']
                 if path == '/api/chat_agent_password_change/':
                     all_body = ['new_password', 'confirm_password', 'old_password', 'current_password']
                 if path == '/api/chat_agent_activity_track/':
