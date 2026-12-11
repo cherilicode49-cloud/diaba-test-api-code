@@ -542,8 +542,41 @@ def vendor_product_search(request):
             | Q(refpro__icontains=product_name)
         )
 
-    serializer = ProductSearchSerializer(qs.order_by('-id'), many=True).data
-    return HttpResponse(JSONRenderer().render({'data': serializer}), content_type='application/json', status=200)
+    ordered_qs = qs.order_by('-id')
+    total_records = ordered_qs.count()
+    has_pagination = any(
+        python_data.get(k) not in [None, '', 'null']
+        for k in ('page_number', 'page', 'row_data', 'row_size', 'page_size')
+    )
+    if has_pagination:
+        try:
+            page_number = max(int(python_data.get('page_number') or python_data.get('page') or 1), 1)
+        except (ValueError, TypeError):
+            page_number = 1
+        try:
+            row_size = max(int(python_data.get('row_data') or python_data.get('row_size') or python_data.get('page_size') or 10), 1)
+        except (ValueError, TypeError):
+            row_size = 10
+        last_row = row_size * page_number
+        first_row = last_row - row_size
+        total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 0
+        page_qs = ordered_qs[first_row:last_row]
+    else:
+        page_number = 1
+        total_pages = 1 if total_records > 0 else 0
+        page_qs = ordered_qs
+
+    serializer = ProductSearchSerializer(page_qs, many=True).data
+    return HttpResponse(
+        JSONRenderer().render({
+            'data': serializer,
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )
 
             
 @csrf_exempt
