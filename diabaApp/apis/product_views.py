@@ -2118,6 +2118,7 @@ def all_product_list(request):
             base_queryset=models.ProductDetail.objects.filter(filter_condition),
             enable_ai=False,
             return_ids=True,
+            enable_fuzzy=False,
         )
         if matched_ids:
             id_qs = models.ProductDetail.objects.filter(id__in=matched_ids)

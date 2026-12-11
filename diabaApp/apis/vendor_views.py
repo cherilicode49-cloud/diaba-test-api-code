@@ -9,6 +9,8 @@ import math, random , calendar
 from datetime import datetime, timedelta
 from django.template.loader import get_template
 from django.core.mail import send_mail
+from django.contrib.auth.hashers import check_password, make_password
+from django.utils.crypto import get_random_string
 from django.conf import settings
 from django.db.models import Sum, Count, F
 import json
@@ -21,8 +23,9 @@ from django.db.models import Sum, Count, F, Q
 import  requests
 from diabaApp.serializer import VendorDetailSerializer, ProductDetailSerializer, ProductModelSerializer, AdminProductModelVariantSerializer, \
     VendorProductPriceSerializer, AdminProductDataSerializer, AdminProductModelDataSerializer, VendorProductvariantSerializer, \
-    VendorDataSerializer, VendorProductDataSerializer, ProductSearchSerializer
-from diabaApp.auth_helper import admin_token_required
+    VendorDataSerializer, VendorProductDataSerializer, ProductSearchSerializer, UserActivitySerializer
+from diabaApp.auth_helper import admin_token_required, vendor_token_required
+from diabaApp.utils import track_user_activity
 
 logger = logging.getLogger(__name__)
 
@@ -226,54 +229,111 @@ def vendor_detail_admin(request):
 @csrf_exempt
 @admin_token_required
 def vendor_product_admin(request):
-    if request.method == 'POST':
-        python_data = JSONParser().parse(io.BytesIO(request.body))
-        vendor = python_data.get('vendor')
-        
-        datadata = models.VendorProductPrice.objects.filter(vendor = vendor).values_list('product', 'model').distinct()
-        get_all_product = models.VendorProductPrice.objects.filter(vendor = vendor).values_list('product', flat=True).distinct('product_id').order_by('product')
-        print(get_all_product, 'get_all_product')
-        list_data = []
-        for product in get_all_product:
-           
-            get_product_data = models.ProductDetail.objects.get(id = product)
-            product_data = AdminProductDataSerializer(get_product_data).data
+    if request.method not in ('POST', 'GET'):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
 
-            get_all_model = models.VendorProductPrice.objects.filter(product = product, vendor = vendor).values_list('model', flat=True).distinct()
-            list_model = []
-            for model in get_all_model:
-                get_model_data = models.ProductModel.objects.get(id = model)
-                model_data = AdminProductModelDataSerializer(get_model_data).data
+    python_data = {}
+    if request.method == 'POST' and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                python_data.update(parsed)
+        except Exception:
+            pass
+    for k, v in request.POST.items():
+        python_data.setdefault(k, v)
+    for k, v in request.GET.items():
+        python_data.setdefault(k, v)
 
-                get_all_variant = models.VendorProductPrice.objects.filter(product = product, vendor = vendor, model = model).values_list('variant', flat=True).distinct()
-                list_variant = []
-                for variant in get_all_variant:
-                    
-                    get_variant_data = models.ProductModelVariant.objects.get(id = variant)
-                    variant_data = AdminProductModelVariantSerializer(get_variant_data).data
-                    
-                    price_data = models.ProductModelVariant.objects.filter(product=product).aggregate(
-                        max_price=Max('price'),
-                        min_price=Min('price')
-                    )
-                    max_price = price_data['max_price']
-                    min_price = price_data['min_price']
+    vendor = python_data.get('vendor') or python_data.get('vendor_id')
+    if vendor in [None, '', 'null']:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'vendor is required.', 'data': []}),
+            content_type='application/json',
+            status=400,
+        )
 
-                    get_all_vendor = models.VendorProductPrice.objects.get(product = product, vendor = vendor, model = model, variant = variant)
-                    vendor_data = VendorProductvariantSerializer(get_all_vendor).data
-                    variant_data.update({'vendor_data':vendor_data})
-                    list_variant.append(variant_data)
-                model_data.update({'variant_data':list_variant})
-                list_model.append(model_data)
-            product_data.update({'model_data':list_model,  'max_price':max_price, 'min_price':min_price})
-            list_data.append(product_data)
-        
-        # print(list_data, 'list_datalist_data')
-        
-        res={
-            'data':list_data
-        }
-        return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status=200)
+    vpp_product_ids = set(
+        models.VendorProductPrice.objects.filter(vendor_id=vendor, product_id__isnull=False)
+        .values_list('product_id', flat=True)
+        .distinct()
+    )
+    direct_product_ids = set(
+        models.ProductDetail.objects.filter(vendor_id=vendor, is_deleted=False)
+        .values_list('id', flat=True)
+    )
+    all_product_ids = sorted(vpp_product_ids | direct_product_ids)
+
+    products_qs = (
+        models.ProductDetail.objects.filter(id__in=all_product_ids, is_deleted=False)
+        .select_related('category', 'subcategory', 'vendor')
+        .order_by('-id')
+    )
+
+    list_data = []
+    for get_product_data in products_qs:
+        product_id = get_product_data.id
+        product_data = AdminProductDataSerializer(get_product_data).data
+
+        price_data = models.ProductModelVariant.objects.filter(product_id=product_id).aggregate(
+            max_price=Max('price'),
+            min_price=Min('price'),
+        )
+        max_price = price_data['max_price']
+        min_price = price_data['min_price']
+
+        vpp_rows = list(
+            models.VendorProductPrice.objects.filter(product_id=product_id, vendor_id=vendor)
+        )
+        vpp_by_variant = {r.variant_id: r for r in vpp_rows if r.variant_id is not None}
+
+        if product_id in vpp_product_ids:
+            model_ids = list({r.model_id for r in vpp_rows if r.model_id is not None})
+            models_qs = models.ProductModel.objects.filter(id__in=model_ids).order_by('-id')
+        else:
+            models_qs = models.ProductModel.objects.filter(product_id=product_id).order_by('-id')
+
+        list_model = []
+        for get_model_data in models_qs:
+            model_data = AdminProductModelDataSerializer(get_model_data).data
+
+            if product_id in vpp_product_ids:
+                variant_ids = [
+                    r.variant_id for r in vpp_rows
+                    if r.model_id == get_model_data.id and r.variant_id is not None
+                ]
+                variants_qs = models.ProductModelVariant.objects.filter(id__in=variant_ids).order_by('-id')
+            else:
+                variants_qs = models.ProductModelVariant.objects.filter(
+                    product_id=product_id, model_id=get_model_data.id
+                ).order_by('-id')
+
+            list_variant = []
+            for get_variant_data in variants_qs:
+                variant_data = AdminProductModelVariantSerializer(get_variant_data).data
+                vpp_obj = vpp_by_variant.get(get_variant_data.id)
+                vendor_data = VendorProductvariantSerializer(vpp_obj).data if vpp_obj else None
+                variant_data.update({'vendor_data': vendor_data})
+                list_variant.append(variant_data)
+
+            model_data.update({'variant_data': list_variant})
+            list_model.append(model_data)
+
+        product_data.update({
+            'model_data': list_model,
+            'max_price': max_price,
+            'min_price': min_price,
+        })
+        list_data.append(product_data)
+
+    res = {
+        'data': list_data,
+    }
+    return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
 
 @csrf_exempt
 def vendor_name_list(request):
@@ -422,39 +482,49 @@ def vendor_credentials_resend(request):
     if request.method == 'POST':
         python_data = JSONParser().parse(io.BytesIO(request.body))
         id = python_data.get('id')
-        if models.VendorDetail.objects.filter(id = id).exists():
-            vendor = models.VendorDetail.objects.get(id = id)
-            try:
-                context = {
-                    'vendor_email':vendor.email,
-                    'vendor_password': vendor.password, 
-                    'vendor_name':vendor.company_name,
-                    'current_year':datetime.now().year
-                }
+        vendor = models.VendorDetail.objects.filter(id=id).first()
+        if not vendor:
+            return HttpResponse(
+                JSONRenderer().render({'message': 'Vendor Not Found'}),
+                content_type='application/json',
+                status=406,
+            )
 
-                htmlgen = get_template("resend_vendor_creds.html").render(context)
-                # send_mail('Diaba - Team Onboarding',"password",'settings.EMAIL_HOST_USER',[email], fail_silently=False, html_message=htmlgen)
+        # Stored vendor.password is a one-way PBKDF2 hash and cannot be decrypted,
+        # so generate a fresh password, email it, and update the stored hash only if email succeeds.
+        new_password = get_random_string(10)
+        try:
+            context = {
+                'vendor_email': vendor.email,
+                'vendor_password': new_password,
+                'vendor_name': vendor.company_name,
+                'current_year': datetime.now().year,
+            }
+            htmlgen = get_template("resend_vendor_creds.html").render(context)
+            send_mail(
+                subject='Diaba - Login Credentials',
+                message=f'Email: {vendor.email}\nPassword: {new_password}',
+                from_email=settings.EMAIL_HOST_USER,
+                recipient_list=[vendor.email],
+                fail_silently=False,
+                html_message=htmlgen,
+            )
+            vendor.password = make_password(new_password)
+            vendor.save(update_fields=['password'])
+        except Exception as e:
+            logger.exception("Failed to resend vendor credentials for vendor_id=%s: %s", id, e)
+            print(e, 'Check the data ')
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': f'Failed to send credentials email: {e}'}),
+                content_type='application/json',
+                status=500,
+            )
 
-                send_mail(
-                    subject='Diaba - Login Credentials',
-                    message='password',
-                    from_email=settings.EMAIL_HOST_USER,
-                    recipient_list=[vendor.email],
-                    fail_silently=False,
-                    html_message=htmlgen
-                )
-            except Exception as e:
-                print("print------>",e)
-            res={
-                'message':"Vendor credentials resent successfully."
-            }
-            return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status=200)
-        else:
-            res = {
-                'message':'Vendor Not Found'
-            }
-            json_data = JSONRenderer().render(res)
-            return HttpResponse(json_data, content_type= 'application/json', status=406)     
+        return HttpResponse(
+            JSONRenderer().render({'message': 'Vendor credentials resent successfully.'}),
+            content_type='application/json',
+            status=200,
+        )
 
 
 @csrf_exempt
@@ -706,3 +776,205 @@ def all_vendor_list(request):
         }
         json_data = JSONRenderer().render(res)
         return HttpResponse(json_data, content_type= 'application/json', status=200)
+
+
+def _extract_vendor_params(request):
+    """Extract parameters from JSON body, POST form, and GET query string."""
+    params = {}
+    if request.method == 'POST' and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                params.update(parsed)
+        except Exception:
+            pass
+    for k, v in request.POST.items():
+        params.setdefault(k, v)
+    for k, v in request.GET.items():
+        params.setdefault(k, v)
+    return params
+
+
+@csrf_exempt
+@vendor_token_required
+def vendor_password_update(request):
+    """
+    POST /api/vendor_password_update/
+    JWT-authenticated endpoint allowing a vendor (e.g. on first-time login) to update their password.
+    """
+    if request.method != 'POST':
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'POST method required'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    params = _extract_vendor_params(request)
+    new_password = params.get('new_password') or params.get('password')
+    confirm_password = params.get('confirm_password')
+    current_password = params.get('current_password') or params.get('old_password')
+
+    if not new_password or len(str(new_password)) < 6:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'new_password must be at least 6 characters.'}),
+            content_type='application/json',
+            status=400,
+        )
+
+    if confirm_password is not None and str(confirm_password) != str(new_password):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'new_password and confirm_password do not match.'}),
+            content_type='application/json',
+            status=400,
+        )
+
+    vendor = request.vendor
+    if current_password is not None and str(current_password) != '':
+        is_match = check_password(str(current_password), vendor.password) or (vendor.password == str(current_password))
+        if not is_match:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'Current password is incorrect.'}),
+                content_type='application/json',
+                status=400,
+            )
+
+    vendor.password = make_password(str(new_password))
+    vendor.save(update_fields=['password'])
+
+    track_user_activity(
+        action_type='VENDOR_PASSWORD_UPDATE',
+        metadata={
+            'role': 'vendor',
+            'vendor_id': vendor.id,
+            'vendor_email': vendor.email,
+            'vendor_name': vendor.vendor_name,
+            'company_name': vendor.company_name,
+        },
+        ip_address=request.META.get('REMOTE_ADDR'),
+    )
+
+    return HttpResponse(
+        JSONRenderer().render({'status': True, 'message': 'Password updated successfully.'}),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@vendor_token_required
+def vendor_activity_track(request):
+    """
+    POST /api/vendor_activity_track/
+    JWT-authenticated endpoint to track vendor activity (login, password change, product/order actions).
+    """
+    if request.method != 'POST':
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'POST method required'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    params = _extract_vendor_params(request)
+    action_type = str(params.get('action_type') or '').strip()
+    if not action_type:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'action_type is required.'}),
+            content_type='application/json',
+            status=400,
+        )
+
+    vendor = request.vendor
+    extra_meta = params.get('metadata') if isinstance(params.get('metadata'), dict) else {}
+    merged_meta = {
+        **extra_meta,
+        'role': 'vendor',
+        'vendor_id': vendor.id,
+        'vendor_email': vendor.email,
+        'vendor_name': vendor.vendor_name,
+        'company_name': vendor.company_name,
+    }
+
+    activity = track_user_activity(
+        action_type=action_type[:50],
+        product_id=params.get('product_id') or params.get('product'),
+        product_name=params.get('product_name'),
+        search_keyword=params.get('search_keyword') or params.get('search'),
+        category_name=params.get('category_name'),
+        metadata=merged_meta,
+        device_id=params.get('device_id'),
+        device_type=params.get('device_type'),
+        ip_address=params.get('ip_address') or request.META.get('HTTP_X_FORWARDED_FOR', '').split(',')[0].strip() or request.META.get('REMOTE_ADDR'),
+        country=params.get('country') or vendor.country,
+    )
+
+    if not activity:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Failed to record vendor activity.'}),
+            content_type='application/json',
+            status=500,
+        )
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Vendor activity tracked successfully.',
+            'activity_id': activity.id,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@admin_token_required
+def vendor_activity_list(request):
+    """
+    GET / POST /api/vendor_activity_list/
+    Admin JWT-authenticated endpoint to list tracked vendor activities.
+    """
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    params = _extract_vendor_params(request)
+    try:
+        page_number = max(int(params.get('page_number') or params.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = max(int(params.get('row_data') or params.get('row_size') or params.get('page_size') or 20), 1)
+    except (ValueError, TypeError):
+        row_size = 20
+
+    qs = models.UserActivity.objects.filter(metadata__role='vendor').order_by('-id')
+    vendor_id = params.get('vendor_id') or params.get('vendor')
+    if vendor_id not in [None, '', 'null']:
+        try:
+            qs = qs.filter(metadata__vendor_id=int(vendor_id))
+        except (ValueError, TypeError):
+            pass
+
+    action_type = str(params.get('action_type') or '').strip()
+    if action_type:
+        qs = qs.filter(action_type__iexact=action_type)
+
+    total_records = qs.count()
+    total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 0
+    last_row = row_size * page_number
+    first_row = last_row - row_size
+
+    data = UserActivitySerializer(qs[first_row:last_row], many=True).data
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'data': data,
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )

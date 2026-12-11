@@ -10,6 +10,7 @@ from django.template.loader import get_template
 from django.core.mail import send_mail
 from django.conf import settings
 from django.contrib.auth.hashers import check_password, make_password
+from django.utils.crypto import get_random_string
 import json
 from django.http import JsonResponse
 
@@ -575,10 +576,24 @@ def vendor_login(request):
                         )
 
                     from diabaApp.auth_helper import generate_tokens_for_vendor
+                    from diabaApp.utils import track_user_activity
                     tokens = generate_tokens_for_vendor(get_user)
+                    track_user_activity(
+                        action_type='VENDOR_LOGIN',
+                        metadata={
+                            'role': 'vendor',
+                            'vendor_id': get_user.id,
+                            'vendor_email': get_user.email,
+                            'vendor_name': get_user.vendor_name,
+                            'company_name': get_user.company_name,
+                            'is_first_time': first_time_login,
+                        },
+                        ip_address=request.META.get('REMOTE_ADDR'),
+                    )
                     res = {
                         'data':user_serialiser,
                         "first_time_login":first_time_login,
+                        "is_first_time": first_time_login,
                         'role':'vendor',
                         'token': tokens['access_token'],
                         'access_token': tokens['access_token'],
@@ -618,15 +633,16 @@ def vendor_register(request):
         now = datetime.now()
         date_time = now.strftime('%Y-%m-%d, %H:%M:%S')
         
-        digits = "abcdefghjiklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-        password = ""
-        for i in range(8) :
-            password += digits[math.floor(random.random() * 52)]
-        
+        raw_password = get_random_string(10)
 
         email = python_data.get('email')
-        address = python_data.get('address', None)
-        address = json.loads(address)
+        address_raw = python_data.get('address', None)
+        if isinstance(address_raw, str) and address_raw.strip():
+            address = json.loads(address_raw)
+        elif isinstance(address_raw, list):
+            address = address_raw
+        else:
+            address = []
         phone_number = python_data.get('phone_number', None)
         
         check_email = models.VendorDetail.objects.filter(email = email).count()
@@ -652,7 +668,7 @@ def vendor_register(request):
                     document_type = python_data.get('document_type', None),
                     document = python_data.get('document', None),
                     website = python_data.get('website'),
-                    password = make_password(password),
+                    password = make_password(raw_password),
                     status = 'Active',
                     is_verify = 'pending',
                     created_at = date_time
@@ -673,7 +689,7 @@ def vendor_register(request):
                 try:
                     context = {
                         'vendor_email':email,
-                        'vendor_password': password, 
+                        'vendor_password': raw_password, 
                         'vendor_name':python_data.get('vendor_name'),
                         'current_year':datetime.now().year
                         }
@@ -682,7 +698,7 @@ def vendor_register(request):
 
                     send_mail(
                         subject='Diaba - Team Onboarding',
-                        message='password',
+                        message=f'Email: {email}\nPassword: {raw_password}',
                         from_email=settings.EMAIL_HOST_USER,
                         recipient_list=[email],
                         fail_silently=False,

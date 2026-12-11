@@ -37,6 +37,9 @@ TOKEN_REQUIRED_PATHS = {
     '/api/web_customer_inquiry_list/',
     '/api/web_container_request_create/',
     '/api/web_customer_container_request_list/',
+    '/api/vendor_password_update/',
+    '/api/vendor_activity_track/',
+    '/api/vendor_activity_list/',
     # Orders & Payments
     '/api/order_create/',
     '/api/order_create_wave_orange/',
@@ -1206,6 +1209,12 @@ def build_openapi_spec(base_url=""):
                     all_body = ['country']
                 if path in ['/api/v1/app/version-check/', '/api/v1/app/version-check', '/api/app_version_check/']:
                     all_body = ['platform', 'app_version']
+                if path == '/api/vendor_password_update/':
+                    all_body = ['new_password', 'confirm_password', 'current_password']
+                if path == '/api/vendor_activity_track/':
+                    all_body = ['action_type', 'product_id', 'product_name', 'search_keyword', 'category_name', 'device_id', 'device_type', 'country', 'metadata']
+                if path == '/api/vendor_activity_list/':
+                    all_body = ['vendor_id', 'action_type', 'page_number', 'row_data']
                 if path == '/api/web_wishlist_toggle/':
                     all_body = ['product_id']
                 if path == '/api/web_customer_wishlist/':

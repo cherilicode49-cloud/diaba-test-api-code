@@ -96,6 +96,9 @@ urlpatterns = [
     path('api/pending_order_vendor_count/',pending_order_vendor_count, name='pending_order_vendor_count'),  #done
     
     path('api/vendor_credentials_resend/',vendor_credentials_resend, name='vendor_credentials_resend'),  #done
+    path('api/vendor_password_update/', vendor_password_update, name='vendor_password_update'),
+    path('api/vendor_activity_track/', vendor_activity_track, name='vendor_activity_track'),
+    path('api/vendor_activity_list/', vendor_activity_list, name='vendor_activity_list'),
 
     ## Category 
     path('api/category_create/',category_create, name='category_create'),  #done

@@ -259,7 +259,7 @@ def _rank_and_order(queryset, raw, term_groups, default_rank=30, include_cat_tag
     )
 
 
-def smart_product_search(search_text, base_queryset=None, limit=None, enable_ai=True, return_ids=False):
+def smart_product_search(search_text, base_queryset=None, limit=None, enable_ai=True, return_ids=False, enable_fuzzy=True):
     """
     Tiered multi-field, bilingual, typo-tolerant product search:
     1. Direct terms (word, stems, direct EN<->FR translations) on structured fields (title, code, refpro, category, subcategory, tag).
@@ -367,21 +367,30 @@ def smart_product_search(search_text, base_queryset=None, limit=None, enable_ai=
         if hit is not None:
             return hit
 
-    # 5. Typo-tolerant fallback using TrigramWordSimilarity across core indexed/short fields (no M2M tag join)
-    fuzzy_query_str = re.sub(r"(.)\1+", r"\1", raw.lower())
-    fuzzy_qs = qs.annotate(
-        sim_name=TrigramWordSimilarity(fuzzy_query_str, "product_name"),
-        sim_name_fr=TrigramWordSimilarity(fuzzy_query_str, "product_name_french"),
-        sim_code=TrigramWordSimilarity(fuzzy_query_str, "product_code"),
-        sim_ref=TrigramWordSimilarity(fuzzy_query_str, "refpro"),
-    ).annotate(
-        best_sim=Greatest("sim_name", "sim_name_fr", "sim_code", "sim_ref")
-    )
+    if not enable_fuzzy and not enable_ai:
+        return [] if return_ids else qs.none()
 
-    strict_fuzzy = fuzzy_qs.filter(best_sim__gt=0.25).order_by("-best_sim", "product_name")
-    hit = _pick(strict_fuzzy)
-    if hit is not None:
-        return hit
+    # Skip fuzzy/AI guessing for obvious keyboard-mash / repeated-character gibberish (e.g. "ssssssddddd")
+    if re.search(r"([a-zA-Z])\1{3,}", raw):
+        return [] if return_ids else qs.none()
+
+    # 5. Typo-tolerant fallback using TrigramWordSimilarity across core indexed/short fields (no M2M tag join)
+    fuzzy_qs = None
+    if enable_fuzzy:
+        fuzzy_query_str = re.sub(r"(.)\1+", r"\1", raw.lower())
+        fuzzy_qs = qs.annotate(
+            sim_name=TrigramWordSimilarity(fuzzy_query_str, "product_name"),
+            sim_name_fr=TrigramWordSimilarity(fuzzy_query_str, "product_name_french"),
+            sim_code=TrigramWordSimilarity(fuzzy_query_str, "product_code"),
+            sim_ref=TrigramWordSimilarity(fuzzy_query_str, "refpro"),
+        ).annotate(
+            best_sim=Greatest("sim_name", "sim_name_fr", "sim_code", "sim_ref")
+        )
+
+        strict_fuzzy = fuzzy_qs.filter(best_sim__gt=0.32).order_by("-best_sim", "product_name")
+        hit = _pick(strict_fuzzy)
+        if hit is not None:
+            return hit
 
     # 6. AI Multimodal Semantic Search (CLIP text-to-text + text-to-image via FAISS)
     if enable_ai:
@@ -402,7 +411,10 @@ def smart_product_search(search_text, base_queryset=None, limit=None, enable_ai=
         except Exception as exc:
             logger.warning("AI semantic search fallback error: %s", exc)
 
-    relaxed_fuzzy = fuzzy_qs.filter(best_sim__gt=0.18).distinct().order_by("-best_sim", "product_name")
+    if not enable_fuzzy or fuzzy_qs is None:
+        return [] if return_ids else qs.none()
+
+    relaxed_fuzzy = fuzzy_qs.filter(best_sim__gt=0.28).distinct().order_by("-best_sim", "product_name")
     if return_ids:
         res = relaxed_fuzzy[:limit] if limit else relaxed_fuzzy
         return list(res.values_list("id", flat=True))
