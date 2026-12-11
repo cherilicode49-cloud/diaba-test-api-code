@@ -40,6 +40,9 @@ TOKEN_REQUIRED_PATHS = {
     '/api/vendor_password_update/',
     '/api/vendor_activity_track/',
     '/api/vendor_activity_list/',
+    '/api/chat_agent_password_change/',
+    '/api/chat_agent_activity_track/',
+    '/api/chat_agent_activity_list/',
     # Orders & Payments
     '/api/order_create/',
     '/api/order_create_wave_orange/',
@@ -1213,6 +1216,12 @@ def build_openapi_spec(base_url=""):
                     all_body = ['new_password', 'confirm_password', 'current_password']
                 if path == '/api/vendor_activity_track/':
                     all_body = ['action_type', 'product_id', 'product_name', 'search_keyword', 'category_name', 'device_id', 'device_type', 'country', 'metadata']
+                if path == '/api/chat_agent_password_change/':
+                    all_body = ['new_password', 'confirm_password', 'old_password', 'current_password']
+                if path == '/api/chat_agent_activity_track/':
+                    all_body = ['action_type', 'product_id', 'product_name', 'search_keyword', 'category_name', 'device_id', 'device_type', 'country', 'metadata']
+                if path == '/api/chat_agent_activity_list/':
+                    all_body = ['agent_id', 'action_type', 'page_number', 'row_data']
                 if path == '/api/vendor_activity_list/':
                     all_body = ['vendor_id', 'action_type', 'page_number', 'row_data']
                 if path == '/api/web_wishlist_toggle/':

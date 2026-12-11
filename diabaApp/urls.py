@@ -93,6 +93,7 @@ urlpatterns = [
     path('api/variant_vendor_list/',variant_vendor_list, name='variant_vendor_list'),#done
     path('api/vendor_detail_admin/',vendor_detail_admin, name='vendor_detail_admin'), #done
     path('api/vendor_product_admin/',vendor_product_admin, name='vendor_product_admin'), #done
+    path('api/vendor_product_list/',vendor_product_admin, name='vendor_product_list'),
     path('api/pending_order_vendor_count/',pending_order_vendor_count, name='pending_order_vendor_count'),  #done
     
     path('api/vendor_credentials_resend/',vendor_credentials_resend, name='vendor_credentials_resend'),  #done
@@ -287,6 +288,8 @@ urlpatterns = [
     path('api/chat_agent_password_change/',chat_agent_password_change, name='chat_agent_password_change'), #done
 
     path('api/chat_agent_credentials_resend/',chat_agent_credentials_resend, name='chat_agent_credentials_resend'), #done
+    path('api/chat_agent_activity_track/', chat_agent_activity_track, name='chat_agent_activity_track'),
+    path('api/chat_agent_activity_list/', chat_agent_activity_list, name='chat_agent_activity_list'),
 
     # BULK IMPORT
     path('api/download_image/',download_image, name='download_image'), #done

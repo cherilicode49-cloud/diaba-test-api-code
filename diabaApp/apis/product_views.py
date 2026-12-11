@@ -1103,52 +1103,114 @@ def product_detail_admin(request):
 
 @csrf_exempt
 def product_detail_vendor(request):
-    if request.method == 'POST':
-        python_data = JSONParser().parse(io.BytesIO(request.body))
-        id = python_data.get('id')
-        vendor = python_data.get('vendor')
-        
-        product_check = models.ProductDetail.objects.filter(id = id).count()
-        if product_check == 1:
-            product = models.ProductDetail.objects.get(id = id)
-            data = ProductDetailSerializer(product).data
+    if request.method not in ('POST', 'GET'):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
 
-            get_image = models.ProductImage.objects.filter(product = id)
-            image_serializer = ProductImageSerializer(get_image, many=True).data
+    python_data = {}
+    if request.method == 'POST' and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                python_data.update(parsed)
+        except Exception:
+            pass
+    for k, v in request.POST.items():
+        python_data.setdefault(k, v)
+    for k, v in request.GET.items():
+        python_data.setdefault(k, v)
 
-            get_other_specification = models.ProductOtherSpecification.objects.filter(product = id)
-            other_serializer = ProductOtherSpecificationSerializer(get_other_specification, many=True).data
+    id = python_data.get('id') or python_data.get('product_id')
+    vendor = python_data.get('vendor') or python_data.get('vendor_id')
 
-            list_model = []
+    from diabaApp.auth_helper import get_token_from_request, decode_token
+    token = get_token_from_request(request)
+    is_vendor_token = False
+    if token:
+        decoded = decode_token(token)
+        if 'error' in decoded:
+            return HttpResponse(
+                JSONRenderer().render({
+                    'status': False,
+                    'message': decoded.get('message', 'Authentication failed'),
+                    'code': decoded.get('error', 'unauthorized'),
+                }),
+                content_type='application/json',
+                status=401,
+            )
+        if decoded.get('role') == 'vendor' and decoded.get('vendor_id'):
+            vend = models.VendorDetail.objects.filter(id=decoded['vendor_id'], status='Active').first()
+            if not vend:
+                return HttpResponse(
+                    JSONRenderer().render({'status': False, 'message': 'vendor account not found or inactive', 'code': 'vendor_not_found'}),
+                    content_type='application/json',
+                    status=401,
+                )
+            vendor = vend.id
+            is_vendor_token = True
 
-            all_model = models.ProductModel.objects.filter(product = id).order_by('-id')
-            for model in all_model:
-                model = models.ProductModel.objects.get(id = model.id)
-                model_serializer = ProductModelSerializer(model).data
-                get_variants = models.ProductModelVariant.objects.filter(model = model.id).order_by('-id')
-                list_variant = []
-                for variant in get_variants:
-                    variants_data = models.ProductModelVariant.objects.get(id = variant.id)
-                    variant_serilizer = ProductModelVariantSerializer(variants_data).data
+    if id in [None, '', 'null']:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'id is required.'}),
+            content_type='application/json',
+            status=400,
+        )
 
-                    # print(variant.id,'<-----variant.id, vendor---->', vendor)
+    product = models.ProductDetail.objects.filter(id=id, is_deleted=False).first()
+    if not product:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Product not found.'}),
+            content_type='application/json',
+            status=404,
+        )
 
-                    vendor_data = models.VendorProductPrice.objects.get(variant= variant.id, vendor = vendor)
-                    
-                    variant_serilizer.update({'vendor_price':vendor_data.price})
-                    list_variant.append(variant_serilizer)
+    if is_vendor_token and vendor is not None:
+        owns_direct = (product.vendor_id == vendor)
+        owns_vpp = models.VendorProductPrice.objects.filter(product_id=product.id, vendor_id=vendor).exists()
+        if not owns_direct and not owns_vpp:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'You do not have access to this product.'}),
+                content_type='application/json',
+                status=403,
+            )
 
-                model_serializer.update({'variants':list_variant})    
-                
-                list_model.append(model_serializer)
-            
-            data.update({'image':image_serializer, 'other_data':other_serializer})
+    data = ProductDetailSerializer(product).data
+    get_image = models.ProductImage.objects.filter(product=product.id)
+    image_serializer = ProductImageSerializer(get_image, many=True).data
 
-        res={
-            'data':data,
-            'models':list_model
-        }
-        return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status=200)
+    get_other_specification = models.ProductOtherSpecification.objects.filter(product=product.id)
+    other_serializer = ProductOtherSpecificationSerializer(get_other_specification, many=True).data
+
+    list_model = []
+    all_model = models.ProductModel.objects.filter(product=product.id).order_by('-id')
+    for model in all_model:
+        model_serializer = ProductModelSerializer(model).data
+        get_variants = models.ProductModelVariant.objects.filter(model=model.id).order_by('-id')
+        list_variant = []
+        for variants_data in get_variants:
+            variant_serilizer = ProductModelVariantSerializer(variants_data).data
+            vendor_data = (
+                models.VendorProductPrice.objects.filter(variant=variants_data.id, vendor=vendor).first()
+                if vendor not in [None, '', 'null']
+                else None
+            )
+            variant_price = vendor_data.price if vendor_data else getattr(variants_data, 'vendor_price', None)
+            variant_serilizer.update({'vendor_price': variant_price})
+            list_variant.append(variant_serilizer)
+
+        model_serializer.update({'variants': list_variant})
+        list_model.append(model_serializer)
+
+    data.update({'image': image_serializer, 'other_data': other_serializer})
+
+    res = {
+        'data': data,
+        'models': list_model,
+    }
+    return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
 
 
 
@@ -2075,6 +2137,18 @@ def all_product_list(request):
     status = python_data.get('status', None)
 
     filter_condition = Q(is_deleted=False)
+
+    # If authenticated as a vendor via Bearer token, restrict list & search to that vendor's products
+    from diabaApp.auth_helper import get_token_from_request, decode_token
+    auth_token = get_token_from_request(request)
+    if auth_token:
+        decoded_auth = decode_token(auth_token)
+        if isinstance(decoded_auth, dict) and decoded_auth.get('role') == 'vendor' and decoded_auth.get('vendor_id'):
+            auth_vendor_id = decoded_auth['vendor_id']
+            vpp_prod_ids = models.VendorProductPrice.objects.filter(
+                vendor_id=auth_vendor_id, product_id__isnull=False
+            ).values_list('product_id', flat=True)
+            filter_condition &= (Q(vendor_id=auth_vendor_id) | Q(id__in=vpp_prod_ids))
 
     # Category Filter
     if category_name not in [None, '', 'null']:

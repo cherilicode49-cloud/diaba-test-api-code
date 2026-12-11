@@ -24,7 +24,7 @@ import  requests
 from diabaApp.serializer import VendorDetailSerializer, ProductDetailSerializer, ProductModelSerializer, AdminProductModelVariantSerializer, \
     VendorProductPriceSerializer, AdminProductDataSerializer, AdminProductModelDataSerializer, VendorProductvariantSerializer, \
     VendorDataSerializer, VendorProductDataSerializer, ProductSearchSerializer, UserActivitySerializer
-from diabaApp.auth_helper import admin_token_required, vendor_token_required
+from diabaApp.auth_helper import admin_token_required, vendor_token_required, get_token_from_request, decode_token
 from diabaApp.utils import track_user_activity
 
 logger = logging.getLogger(__name__)
@@ -226,8 +226,51 @@ def vendor_detail_admin(request):
 
 
 
+def _authenticate_admin_or_vendor(request):
+    """Allow either an active Admin or active Vendor Bearer token."""
+    token = get_token_from_request(request)
+    if not token:
+        return None, None, HttpResponse(
+            JSONRenderer().render({
+                'status': False,
+                'message': 'Authentication required. Please include Authorization: Bearer <access_token>',
+                'code': 'missing_token',
+            }),
+            content_type='application/json',
+            status=401,
+        )
+    decoded = decode_token(token)
+    if 'error' in decoded:
+        return None, None, HttpResponse(
+            JSONRenderer().render({
+                'status': False,
+                'message': decoded.get('message', 'Authentication failed'),
+                'code': decoded.get('error', 'unauthorized'),
+            }),
+            content_type='application/json',
+            status=401,
+        )
+    role = decoded.get('role')
+    if role == 'admin' and decoded.get('admin_id'):
+        adm = models.AdminDetail.objects.filter(id=decoded['admin_id'], status='Active').first()
+        if adm:
+            return 'admin', None, None
+    elif role == 'vendor' and decoded.get('vendor_id'):
+        vend = models.VendorDetail.objects.filter(id=decoded['vendor_id'], status='Active').first()
+        if vend:
+            return 'vendor', vend, None
+    return None, None, HttpResponse(
+        JSONRenderer().render({
+            'status': False,
+            'message': 'Admin or vendor token required',
+            'code': 'invalid_token',
+        }),
+        content_type='application/json',
+        status=401,
+    )
+
+
 @csrf_exempt
-@admin_token_required
 def vendor_product_admin(request):
     if request.method not in ('POST', 'GET'):
         return HttpResponse(
@@ -236,20 +279,16 @@ def vendor_product_admin(request):
             status=405,
         )
 
-    python_data = {}
-    if request.method == 'POST' and request.body:
-        try:
-            parsed = JSONParser().parse(io.BytesIO(request.body))
-            if isinstance(parsed, dict):
-                python_data.update(parsed)
-        except Exception:
-            pass
-    for k, v in request.POST.items():
-        python_data.setdefault(k, v)
-    for k, v in request.GET.items():
-        python_data.setdefault(k, v)
+    role, auth_vendor, err_resp = _authenticate_admin_or_vendor(request)
+    if err_resp:
+        return err_resp
 
-    vendor = python_data.get('vendor') or python_data.get('vendor_id')
+    python_data = _extract_vendor_params(request)
+    if role == 'vendor' and auth_vendor is not None:
+        vendor = auth_vendor.id
+    else:
+        vendor = python_data.get('vendor') or python_data.get('vendor_id')
+
     if vendor in [None, '', 'null']:
         return HttpResponse(
             JSONRenderer().render({'status': False, 'message': 'vendor is required.', 'data': []}),
@@ -273,6 +312,14 @@ def vendor_product_admin(request):
         .select_related('category', 'subcategory', 'vendor')
         .order_by('-id')
     )
+    search_term = str(python_data.get('search_key') or python_data.get('search') or python_data.get('product_name') or '').strip()
+    if search_term:
+        products_qs = products_qs.filter(
+            Q(product_name__icontains=search_term)
+            | Q(product_name_french__icontains=search_term)
+            | Q(product_code__icontains=search_term)
+            | Q(refpro__icontains=search_term)
+        )
 
     list_data = []
     for get_product_data in products_qs:
@@ -422,19 +469,55 @@ def vendor_search_product(request):
 
 @csrf_exempt
 def vendor_product_search(request):
-    json_data = request.body
-    stream = io.BytesIO(json_data)
-    python_data = JSONParser().parse(stream)
-    product_name = python_data.get('product_name')
+    python_data = _extract_vendor_params(request)
+    product_name = str(python_data.get('product_name') or python_data.get('search_key') or python_data.get('search') or '').strip()
 
-    seach_product = models.ProductDetail.objects.filter(product_name__icontains = product_name)
-    serializer = ProductSearchSerializer(seach_product, many=True).data
-    
-    res = {
-        'data': serializer
-    }
-    json_data = JSONRenderer().render(res)
-    return HttpResponse(json_data, content_type= 'application/json', status=200)
+    vendor_id = None
+    token = get_token_from_request(request)
+    if token:
+        decoded = decode_token(token)
+        if 'error' in decoded:
+            return HttpResponse(
+                JSONRenderer().render({
+                    'status': False,
+                    'message': decoded.get('message', 'Authentication failed'),
+                    'code': decoded.get('error', 'unauthorized'),
+                }),
+                content_type='application/json',
+                status=401,
+            )
+        if decoded.get('role') == 'vendor' and decoded.get('vendor_id'):
+            vend = models.VendorDetail.objects.filter(id=decoded['vendor_id'], status='Active').first()
+            if not vend:
+                return HttpResponse(
+                    JSONRenderer().render({'status': False, 'message': 'vendor account not found or inactive', 'code': 'vendor_not_found'}),
+                    content_type='application/json',
+                    status=401,
+                )
+            vendor_id = vend.id
+
+    if vendor_id is None:
+        raw_vendor = python_data.get('vendor') or python_data.get('vendor_id')
+        if raw_vendor not in [None, '', 'null']:
+            vendor_id = raw_vendor
+
+    qs = models.ProductDetail.objects.filter(is_deleted=False)
+    if vendor_id is not None:
+        vpp_ids = models.VendorProductPrice.objects.filter(
+            vendor_id=vendor_id, product_id__isnull=False
+        ).values_list('product_id', flat=True)
+        qs = qs.filter(Q(vendor_id=vendor_id) | Q(id__in=vpp_ids)).distinct()
+
+    if product_name:
+        qs = qs.filter(
+            Q(product_name__icontains=product_name)
+            | Q(product_name_french__icontains=product_name)
+            | Q(product_code__icontains=product_name)
+            | Q(refpro__icontains=product_name)
+        )
+
+    serializer = ProductSearchSerializer(qs.order_by('-id'), many=True).data
+    return HttpResponse(JSONRenderer().render({'data': serializer}), content_type='application/json', status=200)
 
             
 @csrf_exempt

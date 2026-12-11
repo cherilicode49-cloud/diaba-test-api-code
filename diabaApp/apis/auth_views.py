@@ -561,17 +561,17 @@ def vendor_login(request):
                     get_user.save()
                     user_serialiser = VendorDetailSerializer(get_user).data
 
-                    check_login_data = models.VendorLoginHistory.objects.filter(email = email).count()
+                    check_login_data = models.VendorLoginHistory.objects.filter(email__iexact=get_user.email).count()
                     if check_login_data == 0:
                         first_time_login = True
                         login = models.VendorLoginHistory.objects.create(
-                            email = email,
+                            email = get_user.email,
                             login_time = date_time
                         )
                     else:
                         first_time_login = False
                         login = models.VendorLoginHistory.objects.create(
-                            email = email,
+                            email = get_user.email,
                             login_time = date_time
                         )
 
@@ -674,6 +674,8 @@ def vendor_register(request):
                     created_at = date_time
                 )
                 vendor.save()
+                if email:
+                    models.VendorLoginHistory.objects.filter(email__iexact=email).delete()
  
                 if address != None and address != []:
                     for single in address:
@@ -736,29 +738,60 @@ def chat_agent_login(request):
         now = datetime.now()
         date_time = now.strftime('%Y-%m-%d, %H:%M:%S')
 
-        email = python_data.get('email')
-        password = python_data.get('password') 
-        check_email = models.ChatAgentDetail.objects.filter(email = email).count()
+        email = str(python_data.get('email') or '').strip()
+        raw_pw = python_data.get('password')
+        password = str(raw_pw) if raw_pw is not None else ''
+        get_user = models.ChatAgentDetail.objects.filter(email__iexact=email).first() if email else None
 
-        if check_email == 1:
-            get_user = models.ChatAgentDetail.objects.filter(email=email).first()
+        if get_user:
             is_valid = False
-            if get_user and get_user.password and password:
-                if check_password(password, get_user.password):
-                    is_valid = True
-                elif get_user.password == password:
-                    is_valid = True
-                    get_user.password = make_password(password)
+            if get_user.password and password:
+                candidates = [password]
+                if password.strip() and password.strip() != password:
+                    candidates.append(password.strip())
+                for cand in candidates:
+                    if check_password(cand, get_user.password):
+                        is_valid = True
+                        break
+                    elif get_user.password == cand:
+                        is_valid = True
+                        get_user.password = make_password(cand)
+                        break
 
             if is_valid:
+                from diabaApp.auth_helper import generate_tokens_for_agent
+                from diabaApp.utils import track_user_activity
+
+                has_logged_in = (
+                    get_user.lastLoginDate is not None
+                    or models.UserActivity.objects.filter(
+                        action_type='CHAT_AGENT_LOGIN',
+                        metadata__agent_id=get_user.id,
+                    ).exists()
+                )
+                is_first_time = not has_logged_in
+
                 get_user.lastLoginDate = datetime.now()
                 get_user.save()
                 user_serialiser = ChatAgentDetailSerializer(get_user).data
 
-                from diabaApp.auth_helper import generate_tokens_for_agent
+                track_user_activity(
+                    action_type='CHAT_AGENT_LOGIN',
+                    metadata={
+                        'role': 'chat_agent',
+                        'agent_id': get_user.id,
+                        'agent_email': get_user.email,
+                        'agent_name': get_user.name,
+                        'is_first_time': is_first_time,
+                    },
+                    ip_address=request.META.get('REMOTE_ADDR'),
+                )
+
                 tokens = generate_tokens_for_agent(get_user)
                 res = {
                     'data':user_serialiser,
+                    'first_time_login': is_first_time,
+                    'is_first_time': is_first_time,
                     'role':'chat_agent',
                     'token': tokens['access_token'],
                     'access_token': tokens['access_token'],
@@ -795,12 +828,7 @@ def chat_agent_register(request):
         now = datetime.now()
         date_time = now.strftime('%Y-%m-%d, %H:%M:%S')
 
-        digits = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ' 
-        password = ""
-        for i in range(6):
-            password += digits[math.floor(random.random() * 52)]
-
-        # password = "abcdef"
+        raw_password = get_random_string(10)
 
         role_id = models.Role.objects.filter(roleName = "chatagent").first().id
         
@@ -813,7 +841,7 @@ def chat_agent_register(request):
                 name = name,
                 userType_id = role_id,
                 agent_type = agent_type,
-                password = make_password(password),
+                password = make_password(raw_password),
                 is_verified = False,
                 status = 'Active',
                 created_at = datetime.now()
@@ -822,7 +850,7 @@ def chat_agent_register(request):
             try:
                 context = {
                     'agent_email':email,
-                    'agent_password': password, 
+                    'agent_password': raw_password, 
                     'agent_name':name,
                     'current_year':datetime.now().year
                     }
@@ -831,7 +859,7 @@ def chat_agent_register(request):
 
                 send_mail(
                     subject='Diaba - Team Onboarding',
-                    message='password',
+                    message=f'Email: {email}\nPassword: {raw_password}',
                     from_email=settings.EMAIL_HOST_USER,
                     recipient_list=[email],
                     fail_silently=False,

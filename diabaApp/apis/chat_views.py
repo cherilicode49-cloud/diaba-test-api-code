@@ -22,8 +22,12 @@ from django.contrib.postgres.search import TrigramSimilarity
 
 from django.template.loader import get_template
 from django.core.mail import send_mail
+from django.contrib.auth.hashers import check_password, make_password
+from django.utils.crypto import get_random_string
+from diabaApp.auth_helper import get_token_from_request, decode_token, agent_token_required, admin_token_required
+from diabaApp.utils import track_user_activity
 from diabaApp.serializer import ChatConversionSerializer, ChatRoomSerializer, AgentInChatRoomHistorySerializer, ChatCustomerDetailSerializer, \
-    AdminChatAgentDetailSerializer, ChatAgentProductDetailSerializer
+    AdminChatAgentDetailSerializer, ChatAgentProductDetailSerializer, UserActivitySerializer
 
 BASE_URL = settings.BASE_URL
 IMAGE_URL = settings.IMAGE_URL
@@ -696,87 +700,157 @@ def chat_agent_password_change(request):
     if request.method == "POST":
         python_data = JSONParser().parse(io.BytesIO(request.body))
 
-        # print("python_data--chat_agent_password_change--->",python_data)
+        is_agent_token = False
+        agent_id = python_data.get('agent_id', None)
+        token = get_token_from_request(request)
+        if token:
+            decoded = decode_token(token)
+            if 'error' in decoded:
+                return HttpResponse(
+                    JSONRenderer().render({
+                        'status': False,
+                        'message': decoded.get('message', 'Authentication failed'),
+                        'code': decoded.get('error', 'unauthorized'),
+                    }),
+                    content_type='application/json',
+                    status=401,
+                )
+            if decoded.get('role') == 'chat_agent' and decoded.get('agent_id'):
+                agent_id = decoded['agent_id']
+                is_agent_token = True
 
-        agent_id = python_data.get('agent_id',None)
-        new_password = python_data.get('new_password',None)
-        old_password = python_data.get('old_password',None)
+        new_password = python_data.get('new_password', None)
+        old_password = python_data.get('old_password', None) or python_data.get('current_password', None)
+        confirm_password = python_data.get('confirm_password', None)
 
-        if models.ChatAgentDetail.objects.filter(id = agent_id).exists():
+        if not new_password or len(str(new_password)) < 6:
+            return HttpResponse(
+                JSONRenderer().render({'message': 'new_password must be at least 6 characters.'}),
+                content_type='application/json',
+                status=400,
+            )
+
+        if confirm_password is not None and str(confirm_password) != str(new_password):
+            return HttpResponse(
+                JSONRenderer().render({'message': 'new_password and confirm_password do not match.'}),
+                content_type='application/json',
+                status=400,
+            )
+
+        get_agent = models.ChatAgentDetail.objects.filter(id=agent_id).first()
+        if not get_agent:
+            return HttpResponse(
+                JSONRenderer().render({'message': 'Agent Not Exist'}),
+                content_type='application/json',
+                status=406,
+            )
+
+        if old_password is not None and str(old_password) != '':
             if new_password == old_password:
-                res = {
-                    'message':'Old Password and New Password Cannot be same'
-                }
-                return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status=406)
-    
-            else:
-                get_agent = models.ChatAgentDetail.objects.get(id = agent_id)
-                if old_password == get_agent.password:
-                    get_agent.password = new_password
-                    get_agent.is_verified = True
-                    # get_agent.is_verified = False
-                    get_agent.save()
+                return HttpResponse(
+                    JSONRenderer().render({'message': 'Old Password and New Password Cannot be same'}),
+                    content_type='application/json',
+                    status=406,
+                )
+            is_old_valid = bool(
+                get_agent.password
+                and (check_password(str(old_password), get_agent.password) or str(old_password) == get_agent.password)
+            )
+            if not is_old_valid:
+                return HttpResponse(
+                    JSONRenderer().render({'message': 'Incorrect Current Password'}),
+                    content_type='application/json',
+                    status=406,
+                )
+        elif not is_agent_token:
+            return HttpResponse(
+                JSONRenderer().render({'message': 'old_password is required.'}),
+                content_type='application/json',
+                status=400,
+            )
 
-                    res={
-                        'message':'Password Updated Successfully'
-                    }
-                    return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status=200)
-                else:
-                    res={
-                        'message':'Incorrect Current Password'
-                    }
-                    return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status=406)
+        get_agent.password = make_password(str(new_password))
+        get_agent.is_verified = True
+        get_agent.save(update_fields=['password', 'is_verified'])
 
-        
-        else:
-            res={
-                'message':'Agent Not Exist'
-            }
-            return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status=406)
+        track_user_activity(
+            action_type='CHAT_AGENT_PASSWORD_UPDATE',
+            metadata={
+                'role': 'chat_agent',
+                'agent_id': get_agent.id,
+                'agent_email': get_agent.email,
+                'agent_name': get_agent.name,
+            },
+            ip_address=request.META.get('REMOTE_ADDR'),
+        )
+
+        return HttpResponse(
+            JSONRenderer().render({'status': True, 'message': 'Password Updated Successfully'}),
+            content_type='application/json',
+            status=200,
+        )
 
 
 @csrf_exempt
 def chat_agent_credentials_resend(request):
     if request.method == 'POST':
-        python_data = JSONParser().parse(io.BytesIO(request.body))
-        id = python_data.get('id')
-        if models.ChatAgentDetail.objects.filter(id = id).exists():
-            agent = models.ChatAgentDetail.objects.get(id = id)
-            email = agent.email
-            password = agent.password
-            name = agent.name
-            try:
-                context = {
-                    'agent_email':email,
-                    'agent_password': password, 
-                    'agent_name':name,
-                    'current_year':datetime.now().year
-                    }
-                htmlgen = get_template("resend_agent_creds.html").render(context)
-                # send_mail('Diaba - Team Onboarding',"password",'settings.EMAIL_HOST_USER',[email], fail_silently=False, html_message=htmlgen)
-
-                send_mail(
-                    subject='Diaba - Team Onboarding',
-                    message='password',
-                    from_email=settings.EMAIL_HOST_USER,
-                    recipient_list=[email],
-                    fail_silently=False,
-                    html_message=htmlgen
+        token = get_token_from_request(request)
+        if token:
+            decoded = decode_token(token)
+            if 'error' in decoded:
+                return HttpResponse(
+                    JSONRenderer().render({
+                        'status': False,
+                        'message': decoded.get('message', 'Authentication failed'),
+                        'code': decoded.get('error', 'unauthorized'),
+                    }),
+                    content_type='application/json',
+                    status=401,
                 )
-                
-                # print("MAIL SENT SUCCESSFULLY-=-=-=-=-=-=-=-")
-            except Exception as e:
-                print("print------>",e)
-            res={
-                'message':"Chat Agent credentials resent successfully."
+
+        python_data = JSONParser().parse(io.BytesIO(request.body))
+        id = python_data.get('id') or python_data.get('agent_id')
+        agent = models.ChatAgentDetail.objects.filter(id=id).first()
+        if not agent:
+            return HttpResponse(
+                JSONRenderer().render({'message': 'Chat Agent Not Found'}),
+                content_type='application/json',
+                status=406,
+            )
+
+        # Stored agent.password is a one-way PBKDF2 hash; generate a fresh password,
+        # email it, and update the stored hash only if email succeeds.
+        new_password = get_random_string(10)
+        try:
+            context = {
+                'agent_email': agent.email,
+                'agent_password': new_password,
+                'agent_name': agent.name,
+                'current_year': datetime.now().year,
             }
-            return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status=200)
-        else:
-            res = {
-                'message':'Chat Agent Not Found'
-            }
-            json_data = JSONRenderer().render(res)
-            return HttpResponse(json_data, content_type= 'application/json', status=406)
+            htmlgen = get_template("resend_agent_creds.html").render(context)
+            send_mail(
+                subject='Diaba - Team Onboarding',
+                message=f'Email: {agent.email}\nPassword: {new_password}',
+                from_email=settings.EMAIL_HOST_USER,
+                recipient_list=[agent.email],
+                fail_silently=False,
+                html_message=htmlgen,
+            )
+            agent.password = make_password(new_password)
+            agent.save(update_fields=['password'])
+        except Exception as e:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': f'Failed to send credentials email: {e}'}),
+                content_type='application/json',
+                status=500,
+            )
+
+        return HttpResponse(
+            JSONRenderer().render({'status': True, 'message': 'Chat Agent credentials resent successfully.'}),
+            content_type='application/json',
+            status=200,
+        )
 
 
 @csrf_exempt
@@ -1106,6 +1180,142 @@ def delete_chat_message(request):
     else:
         res = {'status': 'error', 'message': 'Method not allowed'}
         return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=405)
+
+
+def _extract_chat_agent_params(request):
+    """Extract parameters from JSON body, POST form, and GET query string."""
+    params = {}
+    if request.method == 'POST' and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                params.update(parsed)
+        except Exception:
+            pass
+    for k, v in request.POST.items():
+        params.setdefault(k, v)
+    for k, v in request.GET.items():
+        params.setdefault(k, v)
+    return params
+
+
+@csrf_exempt
+@agent_token_required
+def chat_agent_activity_track(request):
+    """
+    POST /api/chat_agent_activity_track/
+    JWT-authenticated endpoint to track chat agent activity (login, password change, room/message actions).
+    """
+    if request.method != 'POST':
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'POST method required'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    params = _extract_chat_agent_params(request)
+    action_type = str(params.get('action_type') or '').strip()
+    if not action_type:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'action_type is required.'}),
+            content_type='application/json',
+            status=400,
+        )
+
+    agent = request.agent
+    extra_meta = params.get('metadata') if isinstance(params.get('metadata'), dict) else {}
+    merged_meta = {
+        **extra_meta,
+        'role': 'chat_agent',
+        'agent_id': agent.id,
+        'agent_email': agent.email,
+        'agent_name': agent.name,
+    }
+
+    activity = track_user_activity(
+        action_type=action_type[:50],
+        product_id=params.get('product_id') or params.get('product'),
+        product_name=params.get('product_name'),
+        search_keyword=params.get('search_keyword') or params.get('search'),
+        category_name=params.get('category_name'),
+        metadata=merged_meta,
+        device_id=params.get('device_id'),
+        device_type=params.get('device_type'),
+        ip_address=params.get('ip_address') or request.META.get('HTTP_X_FORWARDED_FOR', '').split(',')[0].strip() or request.META.get('REMOTE_ADDR'),
+        country=params.get('country'),
+    )
+
+    if not activity:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Failed to record chat agent activity.'}),
+            content_type='application/json',
+            status=500,
+        )
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Chat agent activity tracked successfully.',
+            'activity_id': activity.id,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@admin_token_required
+def chat_agent_activity_list(request):
+    """
+    GET / POST /api/chat_agent_activity_list/
+    Admin JWT-authenticated endpoint to list tracked chat agent activities.
+    """
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    params = _extract_chat_agent_params(request)
+    try:
+        page_number = max(int(params.get('page_number') or params.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = max(int(params.get('row_data') or params.get('row_size') or params.get('page_size') or 20), 1)
+    except (ValueError, TypeError):
+        row_size = 20
+
+    qs = models.UserActivity.objects.filter(metadata__role='chat_agent').order_by('-id')
+    agent_id = params.get('agent_id') or params.get('id')
+    if agent_id not in [None, '', 'null']:
+        try:
+            qs = qs.filter(metadata__agent_id=int(agent_id))
+        except (ValueError, TypeError):
+            pass
+
+    action_type = str(params.get('action_type') or '').strip()
+    if action_type:
+        qs = qs.filter(action_type__iexact=action_type)
+
+    total_records = qs.count()
+    total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 0
+    last_row = row_size * page_number
+    first_row = last_row - row_size
+
+    data = UserActivitySerializer(qs[first_row:last_row], many=True).data
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'data': data,
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )
 
 
 
