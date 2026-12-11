@@ -321,8 +321,31 @@ def vendor_product_admin(request):
             | Q(refpro__icontains=search_term)
         )
 
+    total_records = products_qs.count()
+    has_pagination = any(
+        python_data.get(k) not in [None, '', 'null']
+        for k in ('page_number', 'page', 'row_data', 'row_size', 'page_size')
+    )
+    if has_pagination:
+        try:
+            page_number = max(int(python_data.get('page_number') or python_data.get('page') or 1), 1)
+        except (ValueError, TypeError):
+            page_number = 1
+        try:
+            row_size = max(int(python_data.get('row_data') or python_data.get('row_size') or python_data.get('page_size') or 10), 1)
+        except (ValueError, TypeError):
+            row_size = 10
+        last_row = row_size * page_number
+        first_row = last_row - row_size
+        total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 0
+        products_page = products_qs[first_row:last_row]
+    else:
+        page_number = 1
+        total_pages = 1 if total_records > 0 else 0
+        products_page = products_qs
+
     list_data = []
-    for get_product_data in products_qs:
+    for get_product_data in products_page:
         product_id = get_product_data.id
         product_data = AdminProductDataSerializer(get_product_data).data
 
@@ -379,6 +402,9 @@ def vendor_product_admin(request):
 
     res = {
         'data': list_data,
+        'total_records': total_records,
+        'current_page': page_number,
+        'total_pages': total_pages,
     }
     return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
 
@@ -830,35 +856,54 @@ def vendor_list_analyse(request):
 
 @csrf_exempt
 def all_vendor_list(request):
-    if request.method == 'POST':
-        python_data = JSONParser().parse(io.BytesIO(request.body))
-            
-        # print("python_data--all_product_list--->", python_data)
+    if request.method not in ('POST', 'GET'):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
 
-        today = timezone.now()
-        
-        search_key = python_data.get('search_key',None)
+    python_data = _extract_vendor_params(request)
+    search_key = str(python_data.get('search_key') or python_data.get('search') or '').strip()
+    if search_key.lower() == 'null':
+        search_key = ''
 
-        page_number = int(python_data.get('page_number', 1))
-        row_size = int(python_data.get('row_data', 10))
-        last_row = row_size * page_number
-        first_row = last_row - row_size
+    try:
+        page_number = max(int(python_data.get('page_number') or python_data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = max(int(python_data.get('row_data') or python_data.get('row_size') or python_data.get('page_size') or 10), 1)
+    except (ValueError, TypeError):
+        row_size = 10
 
-        search_query = Q()
-        if search_key:
-            search_query = Q(company_name__icontains=search_key) | Q(vendor_name__icontains=search_key) | Q(phone_number__icontains=search_key) | Q(email__icontains=search_key)
+    last_row = row_size * page_number
+    first_row = last_row - row_size
 
-        vendorData = models.VendorDetail.objects.filter(search_query).distinct('id')
-        vendor_count = vendorData.count()
-        vendor_list = vendorData.order_by('-id')[first_row:last_row]
-        serializer = VendorDetailSerializer(vendor_list, many=True).data
+    search_query = Q()
+    if search_key:
+        search_query = (
+            Q(company_name__icontains=search_key)
+            | Q(vendor_name__icontains=search_key)
+            | Q(phone_number__icontains=search_key)
+            | Q(email__icontains=search_key)
+        )
 
-        res = {
-            'data': serializer, 
-            'vendor_count': vendor_count 
-        }
-        json_data = JSONRenderer().render(res)
-        return HttpResponse(json_data, content_type= 'application/json', status=200)
+    vendor_qs = models.VendorDetail.objects.filter(search_query).select_related('category', 'subcategory').order_by('-id')
+    vendor_count = vendor_qs.count()
+    total_pages = int(math.ceil(vendor_count / row_size)) if vendor_count > 0 else 0
+    vendor_list = vendor_qs[first_row:last_row]
+    serializer = VendorDetailSerializer(vendor_list, many=True).data
+
+    res = {
+        'data': serializer,
+        'vendor_count': vendor_count,
+        'total_records': vendor_count,
+        'current_page': page_number,
+        'total_pages': total_pages,
+    }
+    json_data = JSONRenderer().render(res)
+    return HttpResponse(json_data, content_type='application/json', status=200)
 
 
 def _extract_vendor_params(request):
