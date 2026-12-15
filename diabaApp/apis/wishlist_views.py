@@ -26,7 +26,7 @@ from django.core.files.base import ContentFile, File
 from PIL import Image
 from io import BytesIO
 import os 
-from diabaApp.serializer import ProductRequestSerializer, WebProductDataSerializer
+from diabaApp.serializer import ProductRequestSerializer, WebProductDataSerializer, CartDetailSerializer
 from diabaApp.utils import track_user_activity, resolve_customer_country
 from diabaApp.auth_helper import strict_customer_token_required
 
@@ -385,6 +385,347 @@ def web_customer_wishlist(request):
             'total_records': total_records,
             'current_page': page_number,
             'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@strict_customer_token_required
+def web_cart_add(request):
+    """
+    POST /api/web_cart_add/
+    JWT-authenticated web endpoint to add item(s) to the logged-in customer's cart.
+    Accepts either { product_id, variant_id, quantity, shipping_via } or { cart: [...] }.
+    """
+    if request.method != 'POST':
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'POST method required'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    params = _extract_web_wishlist_params(request)
+    items = params.get('cart') if isinstance(params.get('cart'), list) else [params]
+    customer_id = request.customer.id
+    date_time = timezone.now().strftime('%Y-%m-%d, %H:%M:%S')
+
+    last_cart_obj = None
+    added_count = 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        product_id = item.get('product_id') or item.get('product')
+        variant_id = item.get('variant_id') or item.get('variant') or None
+        shipping_via = item.get('shipping_via') or 'By Air'
+        try:
+            qty = max(int(item.get('quantity') or 1), 1)
+        except (ValueError, TypeError):
+            qty = 1
+
+        if product_id in [None, '', 'null']:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'product_id is required.'}),
+                content_type='application/json',
+                status=400,
+            )
+
+        prod_obj = models.ProductDetail.objects.filter(id=product_id, is_deleted=False).first()
+        if not prod_obj:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'Product not found.'}),
+                content_type='application/json',
+                status=404,
+            )
+
+        if variant_id in ['', 'null']:
+            variant_id = None
+        if variant_id is not None:
+            if not models.ProductModelVariant.objects.filter(id=variant_id, product_id=prod_obj.id, is_deleted=False).exists():
+                return HttpResponse(
+                    JSONRenderer().render({'status': False, 'message': 'Variant not found for this product.'}),
+                    content_type='application/json',
+                    status=404,
+                )
+
+        existing = models.CartDetail.objects.filter(
+            customer_id=customer_id,
+            product_id=prod_obj.id,
+            variant_id=variant_id,
+        ).first()
+
+        if existing:
+            existing.quantity = int(existing.quantity or 0) + qty
+            if item.get('shipping_via'):
+                existing.shipping_via = shipping_via
+            existing.save()
+            last_cart_obj = existing
+            action_meta = 'update_qty'
+        else:
+            last_cart_obj = models.CartDetail.objects.create(
+                customer_id=customer_id,
+                product_id=prod_obj.id,
+                variant_id=variant_id,
+                quantity=qty,
+                shipping_via=shipping_via,
+                created_at=date_time,
+            )
+            action_meta = 'added'
+
+        added_count += 1
+        track_user_activity(
+            action_type='ADD_TO_CART',
+            customer_id=customer_id,
+            product_id=prod_obj.id,
+            product_name=prod_obj.product_name,
+            metadata={
+                'variant_id': variant_id,
+                'quantity': last_cart_obj.quantity,
+                'shipping_via': shipping_via,
+                'action': action_meta,
+                'source': 'web',
+            },
+            ip_address=request.META.get('REMOTE_ADDR'),
+        )
+
+    total_cart_items = models.CartDetail.objects.filter(customer_id=customer_id).count()
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Product successfully added to your cart.',
+            'cart_id': last_cart_obj.id if last_cart_obj else None,
+            'quantity': last_cart_obj.quantity if last_cart_obj else 0,
+            'added_count': added_count,
+            'total_cart_items': total_cart_items,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@strict_customer_token_required
+def web_cart_update(request):
+    """
+    POST /api/web_cart_update/
+    JWT-authenticated web endpoint to update quantity / shipping_via of a cart item.
+    If quantity <= 0, removes the item from cart.
+    """
+    if request.method != 'POST':
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'POST method required'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    params = _extract_web_wishlist_params(request)
+    customer_id = request.customer.id
+    cart_id = params.get('cart_id') or params.get('id')
+    product_id = params.get('product_id') or params.get('product')
+    variant_id = params.get('variant_id') or params.get('variant') or None
+
+    if cart_id not in [None, '', 'null']:
+        cart_obj = models.CartDetail.objects.filter(id=cart_id, customer_id=customer_id).first()
+    elif product_id not in [None, '', 'null']:
+        cart_obj = models.CartDetail.objects.filter(
+            customer_id=customer_id,
+            product_id=product_id,
+            variant_id=variant_id if variant_id not in ['', 'null'] else None,
+        ).first()
+    else:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'cart_id or product_id is required.'}),
+            content_type='application/json',
+            status=400,
+        )
+
+    if not cart_obj:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Cart item not found.'}),
+            content_type='application/json',
+            status=404,
+        )
+
+    raw_qty = params.get('quantity')
+    if raw_qty is not None:
+        try:
+            qty = int(raw_qty)
+        except (ValueError, TypeError):
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'Invalid quantity.'}),
+                content_type='application/json',
+                status=400,
+            )
+        if qty <= 0:
+            cart_obj.delete()
+            total_cart_items = models.CartDetail.objects.filter(customer_id=customer_id).count()
+            return HttpResponse(
+                JSONRenderer().render({
+                    'status': True,
+                    'removed': True,
+                    'message': 'Product removed from cart.',
+                    'total_cart_items': total_cart_items,
+                }),
+                content_type='application/json',
+                status=200,
+            )
+        cart_obj.quantity = qty
+
+    if params.get('shipping_via'):
+        cart_obj.shipping_via = params.get('shipping_via')
+    cart_obj.save()
+
+    total_cart_items = models.CartDetail.objects.filter(customer_id=customer_id).count()
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Cart updated successfully.',
+            'cart_id': cart_obj.id,
+            'quantity': cart_obj.quantity,
+            'shipping_via': cart_obj.shipping_via,
+            'total_cart_items': total_cart_items,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@strict_customer_token_required
+def web_cart_remove(request):
+    """
+    POST / DELETE /api/web_cart_remove/
+    JWT-authenticated web endpoint to remove a cart item (or clear_all=true).
+    """
+    if request.method not in ('POST', 'DELETE'):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    params = _extract_web_wishlist_params(request)
+    customer_id = request.customer.id
+    clear_all = str(params.get('clear_all') or '').strip().lower() in ('true', '1', 'yes')
+
+    if clear_all:
+        deleted_count, _ = models.CartDetail.objects.filter(customer_id=customer_id).delete()
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Cart cleared successfully.',
+                'deleted_count': deleted_count,
+                'total_cart_items': 0,
+            }),
+            content_type='application/json',
+            status=200,
+        )
+
+    cart_id = params.get('cart_id') or params.get('id') or params.get('cart')
+    if cart_id in [None, '', 'null']:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'cart_id is required.'}),
+            content_type='application/json',
+            status=400,
+        )
+
+    cart_obj = models.CartDetail.objects.filter(id=cart_id, customer_id=customer_id).first()
+    if not cart_obj:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Cart item not found.'}),
+            content_type='application/json',
+            status=404,
+        )
+
+    track_user_activity(
+        action_type='REMOVE_FROM_CART',
+        customer_id=customer_id,
+        product_id=cart_obj.product_id,
+        product_name=cart_obj.product.product_name if cart_obj.product else None,
+        metadata={'cart_id': cart_obj.id, 'quantity': cart_obj.quantity, 'source': 'web'},
+        ip_address=request.META.get('REMOTE_ADDR'),
+    )
+    cart_obj.delete()
+    total_cart_items = models.CartDetail.objects.filter(customer_id=customer_id).count()
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Product removed from cart.',
+            'total_cart_items': total_cart_items,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+@strict_customer_token_required
+def web_cart_list(request):
+    """
+    GET / POST /api/web_cart_list/
+    JWT-authenticated web endpoint returning the logged-in customer's cart items
+    with localized prices, quantity-wise tier pricing, line totals, and subtotal.
+    """
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    params = _extract_web_wishlist_params(request)
+    currency_code = params.get('currencyCode') or params.get('currency')
+    country_calling_code = params.get('countryCallingCode')
+    country_param = params.get('countryName') or params.get('country')
+    ip_address = params.get('ip_address') or request.META.get('REMOTE_ADDR')
+
+    country_name = resolve_customer_country(
+        currency_code=currency_code,
+        country_calling_code=country_calling_code,
+        country=country_param,
+        ip_address=ip_address,
+        user_id=request.customer.id,
+    )
+
+    cart_qs = (
+        models.CartDetail.objects.filter(
+            customer_id=request.customer.id,
+            product__isnull=False,
+            product__is_deleted=False,
+        )
+        .select_related('product', 'variant', 'variant__model')
+        .order_by('-id')
+    )
+    cart_items = list(cart_qs)
+    serialized = CartDetailSerializer(cart_items, many=True, context={'country': country_name}).data
+
+    from diabaApp.apis.customer_views import _apply_cart_tier_price
+    subtotal = 0.0
+    total_quantity = 0
+    currency_symbol = '$'
+    for item_dict, cart_obj in zip(serialized, cart_items):
+        _apply_cart_tier_price(item_dict, cart_obj, country_name)
+        unit_price = float(item_dict.get('price') or 0)
+        qty = int(cart_obj.quantity or 0)
+        line_total = round(unit_price * qty, 2)
+        item_dict['line_total'] = line_total
+        subtotal += line_total
+        total_quantity += qty
+        if item_dict.get('currency'):
+            currency_symbol = item_dict['currency']
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Cart retrieved successfully.',
+            'data': serialized,
+            'subtotal': round(subtotal, 2),
+            'currency': currency_symbol,
+            'country_name': country_name,
+            'total_cart_items': len(serialized),
+            'total_quantity': total_quantity,
         }),
         content_type='application/json',
         status=200,

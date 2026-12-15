@@ -28,6 +28,10 @@ TOKEN_REQUIRED_PATHS = {
     '/api/add_to_wishlist/',
     '/api/web_wishlist_toggle/',
     '/api/web_customer_wishlist/',
+    '/api/web_cart_add/',
+    '/api/web_cart_update/',
+    '/api/web_cart_remove/',
+    '/api/web_cart_list/',
     '/api/product_remove_from_cart/',
     '/api/customer_cart_check/',
     # Web Customer Authenticated Endpoints
@@ -1237,6 +1241,14 @@ def build_openapi_spec(base_url=""):
                     all_body = ['agent_id', 'action_type', 'page_number', 'row_data']
                 if path == '/api/vendor_activity_list/':
                     all_body = ['vendor_id', 'action_type', 'page_number', 'row_data']
+                if path == '/api/web_cart_add/':
+                    all_body = ['product_id', 'variant_id', 'quantity', 'shipping_via', 'cart']
+                if path == '/api/web_cart_update/':
+                    all_body = ['cart_id', 'product_id', 'variant_id', 'quantity', 'shipping_via']
+                if path == '/api/web_cart_remove/':
+                    all_body = ['cart_id', 'clear_all']
+                if path == '/api/web_cart_list/':
+                    all_body = ['currencyCode', 'countryCallingCode', 'countryName']
                 if path == '/api/web_wishlist_toggle/':
                     all_body = ['product_id']
                 if path == '/api/web_customer_wishlist/':

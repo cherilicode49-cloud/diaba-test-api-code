@@ -593,7 +593,7 @@ def product_model_variant_update(request):
             python_data.update({i: j})
 
         id = python_data.get('id')
-
+        print(python_data, 'python_data')
         def clean_val(key):
             if key not in python_data:
                 return None
@@ -988,6 +988,10 @@ def product_model_variant_update(request):
                                         content_type='application/json',
                                         status=400,
                                     )
+                            else:
+                                models.ProductPriceTier.objects.filter(
+                                    product=get_product, variant=variant_tier_obj
+                                ).delete()
 
                             # Sync VendorProductPrice for this variant
                             if v_vendor_id not in [None, '', 'null']:

@@ -60,6 +60,10 @@ urlpatterns = [
     path('api/web_customer_container_request_list/', web_customer_container_request_list, name='web_customer_container_request_list'),
     path('api/web_wishlist_toggle/', web_wishlist_toggle, name='web_wishlist_toggle'),
     path('api/web_customer_wishlist/', web_customer_wishlist, name='web_customer_wishlist'),
+    path('api/web_cart_add/', web_cart_add, name='web_cart_add'),
+    path('api/web_cart_update/', web_cart_update, name='web_cart_update'),
+    path('api/web_cart_remove/', web_cart_remove, name='web_cart_remove'),
+    path('api/web_cart_list/', web_cart_list, name='web_cart_list'),
 
 
     path('api/app_dyanmic_setting_update/',app_dyanmic_setting_update, name='app_dyanmic_setting_update'), #done
