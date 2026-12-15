@@ -14,6 +14,8 @@ class OrderDetail(models.Model):
     promocodes = models.ManyToManyField('diabaApp.PromocodeDetail', blank=True, related_name='orders', verbose_name='promocodes')
     customer_address = models.ForeignKey('diabaApp.CustomerAddressDetail', null=True,verbose_name="CustomerAddressDetail", on_delete=models.SET_NULL)
     cargo = models.ForeignKey('diabaApp.CargoDetail', null=True,verbose_name="CargoDetail", on_delete=models.SET_NULL)
+    port = models.ForeignKey('diabaApp.CountryPort', null=True, blank=True, verbose_name="CountryPort", on_delete=models.SET_NULL)
+    port_name = models.CharField(max_length=150, verbose_name="port_name", null=True, blank=True)
     order_id = models.CharField(max_length=100, verbose_name="order_id ", db_index=True)
     payment_type = models.CharField(max_length=100, verbose_name="payment_type", null=True)
     payment_id = models.CharField(max_length=100, verbose_name="payment_id", null=True, blank=True)

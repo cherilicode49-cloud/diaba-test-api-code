@@ -76,3 +76,28 @@ class CountryWiseBankDetail(models.Model):
     def __str__(self):
         return "%s" % str(self.id)+"<--id--"+str(self.country) + '-->'+ str(self.bank_name)
 
+
+class CountryPort(models.Model):
+    """Shipping/arrival ports configured under a CountryWithCurrency."""
+    country = models.ForeignKey(
+        CountryWithCurrency,
+        verbose_name="Country",
+        on_delete=models.CASCADE,
+        related_name="ports",
+    )
+    port_name = models.CharField(max_length=150, verbose_name="Port Name")
+    port_name_french = models.CharField(max_length=150, verbose_name="Port Name French", null=True, blank=True)
+    port_code = models.CharField(max_length=50, verbose_name="Port Code", null=True, blank=True)
+    city = models.CharField(max_length=100, verbose_name="City", null=True, blank=True)
+    is_default = models.BooleanField(default=False, verbose_name="Is Default")
+    status = models.CharField(max_length=20, verbose_name="Status", default="Active")
+    is_deleted = models.BooleanField(default=False, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-is_default', 'port_name', 'id']
+
+    def __str__(self):
+        return f"{self.country.country_name if self.country else ''} - {self.port_name}"
+

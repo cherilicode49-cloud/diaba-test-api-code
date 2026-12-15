@@ -172,6 +172,37 @@ class ProductModelVariant(models.Model):
         return "%s" % str(self.id)+'--->MOdel detail----->'+str(self.model)
 
 
+class ProductPriceTier(models.Model):
+    """Quantity-based (tiered) unit price in base USD for a product or specific variant."""
+    product = models.ForeignKey(
+        ProductDetail,
+        verbose_name="ProductDetail",
+        on_delete=models.CASCADE,
+        related_name="price_tiers",
+    )
+    variant = models.ForeignKey(
+        ProductModelVariant,
+        null=True,
+        blank=True,
+        verbose_name="ProductModelVariant",
+        on_delete=models.CASCADE,
+        related_name="price_tiers",
+    )
+    min_quantity = models.PositiveIntegerField(verbose_name="min_quantity")
+    max_quantity = models.PositiveIntegerField(null=True, blank=True, verbose_name="max_quantity")
+    price = models.FloatField(verbose_name="tier_price_usd")
+    status = models.CharField(max_length=20, verbose_name="status", default='Active')
+    is_deleted = models.BooleanField(default=False, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['min_quantity', 'id']
+
+    def __str__(self):
+        return f"{self.product_id} ({self.min_quantity}-{self.max_quantity or '+'}): {self.price}"
+
+
 class ProductRequest(models.Model):
     vendor = models.ForeignKey(VendorDetail, null=True,verbose_name="vendor", on_delete=models.CASCADE)
     product_name = models.CharField(max_length=100, verbose_name="product_name",  null=True)
