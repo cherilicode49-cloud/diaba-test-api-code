@@ -170,6 +170,10 @@ def finalize_pending_order(payment_reference, gateway_txn_id=None, payment_type=
             order_id=order.id, status="pending_payment"
         ).update(status="pending")
 
+        models.OrderTransaction.objects.filter(
+            Q(order_id=order.id) | Q(reference_id=ref)
+        ).exclude(status="SUCCEEDED").update(status="SUCCEEDED", cash_status="paid")
+
         meta = cache.get(f"pending_order_meta:{order.id}") or {}
         if meta:
             from diabaApp.apis.order_views import (
@@ -201,23 +205,30 @@ def finalize_pending_order(payment_reference, gateway_txn_id=None, payment_type=
             except Exception as exc:
                 logger.warning("Wallet redemption error on order %s: %s", order.id, exc)
 
-            cart_pairs = meta.get("cart_pairs") or []
-            if order.customer_id and cart_pairs:
-                for prod_id, var_id in cart_pairs:
-                    q = models.CartDetail.objects.filter(customer_id=order.customer_id, product_id=prod_id)
-                    if var_id:
-                        q = q.filter(variant_id=var_id)
-                    q.delete()
-            elif order.customer_id:
-                prod_ids = list(
-                    models.ProductOrderDetail.objects.filter(order_id=order.id).values_list("product_id", flat=True)
-                )
-                if prod_ids:
-                    models.CartDetail.objects.filter(customer_id=order.customer_id, product_id__in=prod_ids).delete()
-
             cache.delete(f"pending_order_meta:{order.id}")
 
+        if order.customer_id:
+            models.CartDetail.objects.filter(customer_id=order.customer_id).delete()
+
         _send_order_confirmed_push(order)
+
+        from diabaApp.utils import track_user_activity
+        gateway = payment_type or order.payment_type or "online"
+        track_user_activity(
+            action_type="ORDER_PLACED",
+            customer_id=order.customer_id,
+            payment_method=order.payment_type or str(gateway),
+            payment_gateway=str(gateway),
+            metadata={
+                "order_id": order.id,
+                "order_number": order.order_id,
+                "total_price": float(order.total_price) if order.total_price else 0,
+                "currency": str(order.currency or ""),
+                "payment_reference": ref,
+                "gateway_txn_id": gateway_txn_id,
+                "source": "finalize_pending_order",
+            },
+        )
         return order
 
 
@@ -240,6 +251,9 @@ def fail_pending_order(payment_reference):
         models.ProductOrderDetail.objects.filter(
             order_id=order.id, status="pending_payment"
         ).update(status="failed")
+        models.OrderTransaction.objects.filter(
+            Q(order_id=order.id) | Q(reference_id=ref)
+        ).update(status="FAILED", cash_status="failed")
         cache.delete(f"pending_order_meta:{order.id}")
         return order
 
@@ -254,54 +268,90 @@ def _query_gateway_status(order, reference):
     if not ref:
         return "pending"
 
+    txn = None
+    if order:
+        txn = models.OrderTransaction.objects.filter(order_id=order.id).order_by("-id").first()
+    if not txn and ref:
+        txn = models.OrderTransaction.objects.filter(reference_id=ref).order_by("-id").first()
+    gateway_id = str((txn.payment_id if txn and txn.payment_id else None) or ref).strip()
+
     try:
-        if "wave" in ptype or ref.startswith("cos-"):
+        if "wave" in ptype or ref.startswith("cos-") or gateway_id.startswith("cos-"):
             api_key = getattr(settings, "WAVE_API_KEY", None)
-            if api_key:
+            if api_key and gateway_id:
+                headers = {"Authorization": f"Bearer {api_key}"}
+                signing_secret = getattr(settings, "WAVE_SIGNING_SECRET", None)
+                if signing_secret:
+                    import hmac, hashlib, time
+                    ts = str(int(time.time()))
+                    sig = hmac.new(signing_secret.encode(), ts.encode(), hashlib.sha256).hexdigest()
+                    headers["Wave-Signature"] = f"t={ts},v1={sig}"
                 resp = requests.get(
-                    f"https://api.wave.com/v1/checkout/sessions/{ref}",
-                    headers={"Authorization": f"Bearer {api_key}"},
+                    f"https://api.wave.com/v1/checkout/sessions/{gateway_id}",
+                    headers=headers,
                     timeout=15,
                 )
                 if resp.status_code == 200:
                     data = resp.json()
                     p_stat = str(data.get("payment_status") or "").lower()
                     c_stat = str(data.get("checkout_status") or "").lower()
-                    if p_stat == "succeeded" or c_stat == "complete":
+                    if p_stat in ("succeeded", "success", "completed", "paid") or c_stat in ("complete", "completed"):
                         return "paid"
-                    if p_stat in ("failed", "cancelled") or c_stat == "expired":
+                    if p_stat in ("failed", "cancelled", "canceled") or c_stat == "expired":
                         return "failed"
-        elif "stripe" in ptype or ref.startswith(("cs_", "pi_")):
+        elif "stripe" in ptype or ref.startswith(("cs_", "pi_")) or gateway_id.startswith(("cs_", "pi_")):
             import stripe
             stripe.api_key = getattr(settings, "STRIPE_SECRET_KEY", None)
+            stripe_id = gateway_id if gateway_id.startswith(("cs_", "pi_")) else ref
             if stripe.api_key:
-                if ref.startswith("cs_"):
-                    sess = stripe.checkout.Session.retrieve(ref)
+                if stripe_id.startswith("cs_"):
+                    sess = stripe.checkout.Session.retrieve(stripe_id)
                     if sess.payment_status == "paid":
                         return "paid"
                     if sess.status == "expired":
                         return "failed"
-                elif ref.startswith("pi_"):
-                    pi = stripe.PaymentIntent.retrieve(ref)
+                elif stripe_id.startswith("pi_"):
+                    pi = stripe.PaymentIntent.retrieve(stripe_id)
                     if pi.status == "succeeded":
                         return "paid"
-                    if pi.status in ("canceled", "requires_payment_method"):
+                    if pi.status == "canceled":
                         return "failed"
         else:
             # Bictorys status check
-            secret_key = getattr(settings, "BICTORYS_SECRET_KEY", None) or getattr(settings, "BICTORYS_API_KEY", None)
-            base_url = getattr(settings, "BICTORYS_BASE_URL", "https://api.bictorys.com")
-            if secret_key:
+            secret_key = getattr(settings, "BICTORYS_API_KEY", None) or getattr(settings, "BICTORYS_SECRET_KEY", None)
+            base_url = getattr(settings, "BICTORYS_API_URL", None) or getattr(settings, "BICTORYS_BASE_URL", "https://api.bictorys.com")
+            headers = {"X-Api-Key": secret_key, "Accept": "application/json"} if secret_key else {}
+            if secret_key and ref:
+                # Primary lookup: /pay/v1/charges returns a chargeId, whereas /pay/v1/transactions/{id}/status expects a transactionId.
+                # Querying /pay/v1/transactions?payment_reference=<ref> returns the actual transaction(s) and their real status.
+                list_resp = requests.get(
+                    f"{base_url.rstrip('/')}/pay/v1/transactions",
+                    params={"payment_reference": ref},
+                    headers=headers,
+                    timeout=15,
+                )
+                if list_resp.status_code == 200:
+                    txns = list_resp.json()
+                    if isinstance(txns, dict):
+                        txns = txns.get("data") or txns.get("transactions") or []
+                    if isinstance(txns, list) and txns:
+                        statuses = [str(item.get("status") or "").lower() for item in txns if isinstance(item, dict)]
+                        if any(st in ("succeeded", "success", "successful", "completed", "paid") for st in statuses):
+                            return "paid"
+                        if statuses and all(st in ("failed", "cancelled", "canceled", "expired", "rejected", "reversed") for st in statuses):
+                            return "failed"
+
+            if secret_key and gateway_id:
                 resp = requests.get(
-                    f"{base_url.rstrip('/')}/pay/v1/charges/{ref}",
-                    headers={"X-Api-Key": secret_key},
+                    f"{base_url.rstrip('/')}/pay/v1/transactions/{gateway_id}/status",
+                    headers=headers,
                     timeout=15,
                 )
                 if resp.status_code == 200:
                     st = str(resp.json().get("status") or "").lower()
-                    if st in ("succeeded", "success", "completed", "paid"):
+                    if st in ("succeeded", "success", "successful", "completed", "paid"):
                         return "paid"
-                    if st in ("failed", "cancelled", "expired", "rejected"):
+                    if st in ("failed", "cancelled", "canceled", "expired", "rejected", "reversed"):
                         return "failed"
     except Exception as exc:
         logger.warning("Gateway status lookup error for ref=%s: %s", ref, exc)
@@ -313,6 +363,7 @@ def check_and_reconcile_payment_status(reference=None, order_id=None):
     Unified payment_status lookup used by app callback & cold-start recovery.
     Returns { status: 'paid'|'pending'|'failed', order_id, order_status, payment_reference }.
     """
+    print("payment ref", reference, order_id)
     order = None
     if order_id not in [None, "", "null"]:
         if str(order_id).isdigit():
@@ -329,9 +380,11 @@ def check_and_reconcile_payment_status(reference=None, order_id=None):
     if reference:
         txn = models.OrderTransaction.objects.filter(reference_id=str(reference).strip()).first()
 
+    print("order", order, order.status)
     if order:
         if order.status == "completed" and order.order_status != "pending_payment":
             return {
+                "success": True,
                 "status": "paid",
                 "order_id": f"#{order.order_id}",
                 "id": order.id,
@@ -340,6 +393,7 @@ def check_and_reconcile_payment_status(reference=None, order_id=None):
             }
         if order.status == "failed":
             return {
+                "success": True,
                 "status": "failed",
                 "order_id": f"#{order.order_id}",
                 "id": order.id,
@@ -347,10 +401,21 @@ def check_and_reconcile_payment_status(reference=None, order_id=None):
                 "payment_reference": order.payment_id,
             }
         if order.status == "pending_payment":
+            if txn and str(txn.status or "").lower() in ("success", "succeeded", "successful", "completed", "paid"):
+                order = finalize_pending_order(reference or order.payment_id)
+                return {
+                    "success": True,
+                    "status": "paid",
+                    "order_id": f"#{order.order_id}",
+                    "id": order.id,
+                    "order_status": order.order_status,
+                    "payment_reference": order.payment_id,
+                }
             gw_status = _query_gateway_status(order, reference or order.payment_id)
             if gw_status == "paid":
                 order = finalize_pending_order(reference or order.payment_id)
                 return {
+                    "success": True,
                     "status": "paid",
                     "order_id": f"#{order.order_id}",
                     "id": order.id,
@@ -360,6 +425,7 @@ def check_and_reconcile_payment_status(reference=None, order_id=None):
             if gw_status == "failed":
                 order = fail_pending_order(reference or order.payment_id)
                 return {
+                    "success": True,
                     "status": "failed",
                     "order_id": f"#{order.order_id}",
                     "id": order.id,
@@ -367,6 +433,7 @@ def check_and_reconcile_payment_status(reference=None, order_id=None):
                     "payment_reference": order.payment_id,
                 }
             return {
+                "success": True,
                 "status": "pending",
                 "order_id": f"#{order.order_id}",
                 "id": order.id,
@@ -377,8 +444,8 @@ def check_and_reconcile_payment_status(reference=None, order_id=None):
     if txn:
         t_stat = str(txn.status or "").lower()
         if t_stat in ("success", "succeeded", "completed", "paid"):
-            return {"status": "paid", "order_id": None, "order_status": "completed", "payment_reference": txn.reference_id}
+            return {"success": True, "status": "paid", "order_id": None, "order_status": "completed", "payment_reference": txn.reference_id}
         if t_stat in ("failed", "cancelled", "expired"):
-            return {"status": "failed", "order_id": None, "order_status": "failed", "payment_reference": txn.reference_id}
+            return {"success": True, "status": "failed", "order_id": None, "order_status": "failed", "payment_reference": txn.reference_id}
 
-    return {"status": "pending", "order_id": None, "order_status": "pending", "payment_reference": reference}
+    return {"success": True, "status": "pending", "order_id": None, "order_status": "pending", "payment_reference": reference}

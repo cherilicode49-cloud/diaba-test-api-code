@@ -347,7 +347,7 @@ urlpatterns = [
     
     # path("api/bictorys_webhook/", bictorys_webhook,name='bictorys_webhook'),#done
     path("webhook/bictorys/",bictorys_webhook,name="bictorys_webhook"),
-    path("api/payment_status/",bictorys_payment_status,name="bictorys-payment-status"),
+    path("api/bictorys_payment_status/",bictorys_payment_status,name="bictorys-payment-status"),
     # path("shipsgo/container-status/",shipsgo_container_status,name="shipsgo-container-status"),
     path("api/container_status_view/",container_status_view,name="container-status"),
 

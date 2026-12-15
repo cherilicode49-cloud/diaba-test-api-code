@@ -44,6 +44,52 @@ from django.views.decorators.csrf import csrf_exempt
 
 from rest_framework.parsers import JSONParser
 from rest_framework.renderers import JSONRenderer
+from diabaApp.utils import track_user_activity
+
+
+def _get_client_ip(request):
+    if not request:
+        return None
+    x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
+    if x_forwarded_for:
+        return x_forwarded_for.split(',')[0].strip()
+    return request.META.get('REMOTE_ADDR')
+
+
+def _extract_customer_id(python_data, order=None):
+    if order and getattr(order, 'customer_id', None):
+        return order.customer_id
+    if isinstance(python_data, dict):
+        cid = python_data.get('customer') or python_data.get('customer_id')
+        if cid:
+            return cid
+        order_payload = python_data.get('order_payload')
+        if isinstance(order_payload, dict):
+            return order_payload.get('customer') or order_payload.get('customer_id')
+    return None
+
+
+def _track_payment_activity(
+    request,
+    action_type,
+    payment_gateway,
+    payment_method=None,
+    python_data=None,
+    order=None,
+    metadata=None,
+):
+    data = python_data if isinstance(python_data, dict) else {}
+    track_user_activity(
+        action_type=action_type,
+        customer_id=_extract_customer_id(data, order=order),
+        payment_method=payment_method or payment_gateway,
+        payment_gateway=payment_gateway,
+        metadata=metadata or {},
+        device_id=data.get('device_id'),
+        device_type=data.get('device_type'),
+        ip_address=data.get('ip_address') or _get_client_ip(request),
+        country=data.get('country'),
+    )
 
 @csrf_exempt
 def cash_in_view(request):
@@ -128,6 +174,20 @@ def payment_callback(request):
         # print(get_transaction, 'get_transaction')
         cart_data = models.CartDetail.objects.filter(customer = get_transaction.customer.id)
         cart_data.delete()
+
+        track_user_activity(
+            action_type='ORDER_PLACED',
+            customer_id=get_customer,
+            payment_method=get_transaction.payment_type,
+            payment_gateway='apidts',
+            metadata={
+                'order_id': order.id,
+                'order_number': order_number,
+                'reference_id': reference_id,
+                'api': 'payment_callback',
+            },
+            ip_address=_get_client_ip(request),
+        )
 
         res={
             'status': status,
@@ -232,6 +292,7 @@ def create_wave_checkout(request):
         }
         order_payload = python_data.get('order_payload')
         wave_session_id = wave_data.get('id') if isinstance(wave_data, dict) else None
+        pending_order = None
         if response.status_code in (200, 201) and isinstance(order_payload, dict) and wave_session_id:
             from diabaApp.services.order_payment_service import create_pending_order
             pending_order = create_pending_order(order_payload, wave_session_id, payment_type='wave')
@@ -239,6 +300,24 @@ def create_wave_checkout(request):
                 res['order_id'] = f"#{pending_order.order_id}"
                 res['id'] = pending_order.id
                 res['payment_reference'] = wave_session_id
+
+        if response.status_code in (200, 201):
+            _track_payment_activity(
+                request,
+                action_type='PAYMENT_METHOD_SELECT',
+                payment_gateway='wave',
+                payment_method='wave',
+                python_data=python_data,
+                order=pending_order,
+                metadata={
+                    'payment_reference': wave_session_id,
+                    'amount': amount,
+                    'currency': currency,
+                    'order_id': pending_order.id if pending_order else None,
+                    'order_number': pending_order.order_id if pending_order else None,
+                    'api': 'create_wave_checkout',
+                },
+            )
 
         return HttpResponse(JSONRenderer().render(res),content_type='application/json',status=response.status_code)
 
@@ -361,6 +440,19 @@ def initiate_payment(request):
             "payment_url": data.get("payment_url"),
             "order_id": order_id
         }
+        _track_payment_activity(
+            request,
+            action_type='PAYMENT_METHOD_SELECT',
+            payment_gateway='orange_money',
+            payment_method='orange_money',
+            python_data=python_data,
+            metadata={
+                'order_id': order_id,
+                'amount': amount,
+                'currency': 'XOF',
+                'api': 'initiate_payment',
+            },
+        )
         return HttpResponse(JSONRenderer().render(res), content_type="application/json", status=200)
 
     except requests.RequestException as e:
@@ -873,6 +965,25 @@ def initiate_bictorys_payment(request):
                 transaction.order = pending_order
                 transaction.save(update_fields=["order"])
 
+        _track_payment_activity(
+            request,
+            action_type="PAYMENT_METHOD_SELECT",
+            payment_gateway="bictorys",
+            payment_method=python_data.get("payment_method") or python_data.get("payment_type") or "bictorys",
+            python_data=python_data,
+            order=pending_order,
+            metadata={
+                "payment_reference": payment_reference,
+                "bictorys_transaction_id": charge_id,
+                "transaction_id": transaction.id,
+                "amount": amount,
+                "currency": currency,
+                "order_id": pending_order.id if pending_order else None,
+                "order_number": pending_order.order_id if pending_order else None,
+                "api": "initiate_bictorys_payment",
+            },
+        )
+
         # -----------------------------------------
         # Response to React Native
         # -----------------------------------------
@@ -1030,7 +1141,8 @@ def bictorys_payment_status(request):
         # Security Check: Prevent Reusing an Already Processed Payment
         # -------------------------------------------------
         already_used_order = models.OrderDetail.objects.filter(payment_id=payment_reference).first()
-        if transaction.order_id or already_used_order:
+        linked_order = transaction.order or already_used_order
+        if linked_order and linked_order.status != "pending_payment":
             linked_order_id = transaction.order_id or (already_used_order.order_id if already_used_order else "")
             print(f"FRAUD/REUSE BLOCKED in payment_status: {payment_reference} already used for order {linked_order_id}")
             return HttpResponse(
@@ -2623,7 +2735,24 @@ def initiate_bictorys_payment_for_inquiry(request):
                 status="PENDING"
             )
         )
- 
+
+        _track_payment_activity(
+            request,
+            action_type="PAYMENT_METHOD_SELECT",
+            payment_gateway="bictorys",
+            payment_method=python_data.get("payment_method") or python_data.get("payment_type") or "bictorys",
+            python_data=python_data,
+            metadata={
+                "payment_reference": payment_reference,
+                "bictorys_transaction_id": charge_id,
+                "transaction_id": transaction.id,
+                "inquiry_id": python_data.get("inquiry_id"),
+                "amount": amount,
+                "currency": currency,
+                "api": "initiate_bictorys_payment_for_inquiry",
+            },
+        )
+
         # -----------------------------------------
         # Response to React Native
         # -----------------------------------------
@@ -2932,10 +3061,10 @@ def initiate_stripe_payment(request):
             }
         )
 
-        print(
-            "STRIPE PAYMENT INTENT:",
-            payment_intent
-        )
+        # print(
+        #     "STRIPE PAYMENT INTENT:",
+        #     payment_intent
+        # )
 
         # -----------------------------------------
         # Extract Stripe transaction ID
@@ -3008,6 +3137,25 @@ def initiate_stripe_payment(request):
                 transaction.order = pending_order
                 transaction.save(update_fields=["order"])
 
+        _track_payment_activity(
+            request,
+            action_type="PAYMENT_METHOD_SELECT",
+            payment_gateway="stripe",
+            payment_method=python_data.get("payment_method") or python_data.get("payment_type") or "stripe",
+            python_data=python_data,
+            order=pending_order,
+            metadata={
+                "payment_reference": payment_reference,
+                "stripe_payment_intent_id": payment_intent_id,
+                "transaction_id": transaction.id,
+                "amount": amount,
+                "currency": currency.upper(),
+                "order_id": pending_order.id if pending_order else None,
+                "order_number": pending_order.order_id if pending_order else None,
+                "api": "initiate_stripe_payment",
+            },
+        )
+
         # -----------------------------------------
         # Response to React Native
         # -----------------------------------------
@@ -3039,10 +3187,10 @@ def initiate_stripe_payment(request):
 
     except stripe.error.StripeError as e:
 
-        print(
-            "STRIPE PAYMENT ERROR:",
-            str(e)
-        )
+        # print(
+        #     "STRIPE PAYMENT ERROR:",
+        #     str(e)
+        # )
 
         return HttpResponse(
             JSONRenderer().render({
@@ -3062,10 +3210,10 @@ def initiate_stripe_payment(request):
 
     except Exception as e:
 
-        print(
-            "STRIPE PAYMENT ERROR:",
-            str(e)
-        )
+        # print(
+        #     "STRIPE PAYMENT ERROR:",
+        #     str(e)
+        # )
 
         return HttpResponse(
             JSONRenderer().render({
@@ -3154,10 +3302,10 @@ def stripe_webhook(request):
 
     except ValueError as e:
 
-        print(
-            "STRIPE WEBHOOK INVALID PAYLOAD:",
-            str(e)
-        )
+        # print(
+        #     "STRIPE WEBHOOK INVALID PAYLOAD:",
+        #     str(e)
+        # )
 
         return HttpResponse(
             JSONRenderer().render({
@@ -3171,10 +3319,10 @@ def stripe_webhook(request):
 
     except stripe.error.SignatureVerificationError as e:
 
-        print(
-            "STRIPE WEBHOOK SIGNATURE ERROR:",
-            str(e)
-        )
+        # print(
+        #     "STRIPE WEBHOOK SIGNATURE ERROR:",
+        #     str(e)
+        # )
 
         return HttpResponse(
             JSONRenderer().render({
@@ -3194,15 +3342,15 @@ def stripe_webhook(request):
 
     payment_intent = event["data"]["object"]
 
-    print(
-        "STRIPE WEBHOOK EVENT:",
-        event_type
-    )
+    # print(
+    #     "STRIPE WEBHOOK EVENT:",
+    #     event_type
+    # )
 
-    print(
-        "STRIPE PAYMENT INTENT:",
-        payment_intent
-    )
+    # print(
+    #     "STRIPE PAYMENT INTENT:",
+    #     payment_intent
+    # )
 
     # =================================================
     # PAYMENT SUCCESSFUL
@@ -3224,15 +3372,15 @@ def stripe_webhook(request):
             "currency"
         )
 
-        print(
-            "STRIPE PAYMENT SUCCESS:",
-            payment_intent_id
-        )
+        # print(
+        #     "STRIPE PAYMENT SUCCESS:",
+        #     payment_intent_id
+        # )
 
-        print(
-            "STRIPE CURRENCY:",
-            stripe_currency
-        )
+        # print(
+        #     "STRIPE CURRENCY:",
+        #     stripe_currency
+        # )
 
         # ---------------------------------------------
         # Find local transaction
@@ -3248,10 +3396,10 @@ def stripe_webhook(request):
 
         except models.OrderTransaction.DoesNotExist:
 
-            print(
-                "Stripe transaction not found:",
-                payment_intent_id
-            )
+            # print(
+            #     "Stripe transaction not found:",
+            #     payment_intent_id
+            # )
 
             return HttpResponse(
                 JSONRenderer().render({
@@ -3277,25 +3425,25 @@ def stripe_webhook(request):
             stripe_currency
         ).strip().lower()
 
-        print(
-            "EXPECTED CURRENCY:",
-            expected_currency
-        )
+        # print(
+        #     "EXPECTED CURRENCY:",
+        #     expected_currency
+        # )
 
-        print(
-            "RECEIVED CURRENCY:",
-            received_currency
-        )
+        # print(
+        #     "RECEIVED CURRENCY:",
+        #     received_currency
+        # )
 
         if expected_currency != received_currency:
 
-            print(
-                "STRIPE CURRENCY MISMATCH:",
-                "Expected:",
-                expected_currency,
-                "Received:",
-                received_currency
-            )
+            # print(
+            #     "STRIPE CURRENCY MISMATCH:",
+            #     "Expected:",
+            #     expected_currency,
+            #     "Received:",
+            #     received_currency
+            # )
 
             transaction.status = "FAILED"
 
@@ -3357,13 +3505,13 @@ def stripe_webhook(request):
 
         if amount_received != expected_amount:
 
-            print(
-                "STRIPE AMOUNT MISMATCH:",
-                "Expected:",
-                expected_amount,
-                "Received:",
-                amount_received
-            )
+            # print(
+            #     "STRIPE AMOUNT MISMATCH:",
+            #     "Expected:",
+            #     expected_amount,
+            #     "Received:",
+            #     amount_received
+            # )
 
             transaction.status = "FAILED"
 
@@ -3420,15 +3568,15 @@ def stripe_webhook(request):
             payment_type="stripe",
         )
 
-        print(
-            "Stripe transaction marked as PAID:",
-            transaction.id
-        )
+        # print(
+        #     "Stripe transaction marked as PAID:",
+        #     transaction.id
+        # )
 
-        print(
-            "Paid currency:",
-            transaction.currency
-        )
+        # print(
+        #     "Paid currency:",
+        #     transaction.currency
+        # )
 
     # =================================================
     # PAYMENT FAILED
@@ -3438,10 +3586,10 @@ def stripe_webhook(request):
 
         payment_intent_id = payment_intent.get("id")
 
-        print(
-            "STRIPE PAYMENT FAILED:",
-            payment_intent_id
-        )
+        # print(
+        #     "STRIPE PAYMENT FAILED:",
+        #     payment_intent_id
+        # )
 
         try:
 
@@ -3477,10 +3625,10 @@ def stripe_webhook(request):
 
         payment_intent_id = payment_intent.get("id")
 
-        print(
-            "STRIPE PAYMENT CANCELLED:",
-            payment_intent_id
-        )
+        # print(
+        #     "STRIPE PAYMENT CANCELLED:",
+        #     payment_intent_id
+        # )
 
         try:
 
@@ -3946,7 +4094,7 @@ def payment_status_view(request):
         params.setdefault(k, v)
     for k, v in request.GET.items():
         params.setdefault(k, v)
-
+    print(params, 'params')
     reference = params.get("reference") or params.get("payment_reference") or params.get("payment_id")
     order_id = params.get("order_id") or params.get("id")
 
