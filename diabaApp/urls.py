@@ -358,6 +358,8 @@ urlpatterns = [
 
     path("api/initiate_stripe_payment/",initiate_stripe_payment,name="initiate_stripe_payment"),
     path("api/stripe/webhook/",stripe_webhook,name="stripe_webhook"),
+    path("api/wave_webhook/", wave_webhook, name="wave_webhook"),
+    path("api/payment_status/", payment_status_view, name="payment_status"),
     path("api/stripe_payment_status/",stripe_payment_status,name="stripe_payment_status"),
 
     ### Transaction 
@@ -378,6 +380,8 @@ urlpatterns = [
     #Country With Currency
     path('api/create_countrywithcurrency/',create_countrywithcurrency, name='create_countrywithcurrency'), #done
     path('api/countrywithcurrency_list_admin/',countrywithcurrency_list_admin, name='countrywithcurrency_list_admin'), #done
+    path('api/country_list_web/',country_list_web, name='country_list_web'), #done
+    
     path('api/update_countrywithcurrency/',update_countrywithcurrency, name='update_countrywithcurrency'), #done
     path('api/delete_countrywithcurrency/',delete_countrywithcurrency, name='delete_countrywithcurrency'), #done
     path('api/update_countrywithcurrency_price_by/',update_countrywithcurrency_price_by, name='update_countrywithcurrency_price_by'), #done

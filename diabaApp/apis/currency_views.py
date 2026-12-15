@@ -95,6 +95,19 @@ def countrywithcurrency_list_admin(request):
         return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status = 200)
 
 
+
+@csrf_exempt
+def country_list_web(request):
+        countrywithcurrency_list = models.CountryWithCurrency.objects.filter(status= "Active").order_by('-id')
+        countrywithcurrency_list_serializer = AdminCountryWithCurrencyListSerializer(countrywithcurrency_list, many=True).data
+
+        res = {
+            'data':countrywithcurrency_list_serializer
+        }
+        return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status = 200)
+
+
+
 @csrf_exempt
 def update_countrywithcurrency(request):
     if request.method == "POST":

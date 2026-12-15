@@ -225,10 +225,21 @@ def create_wave_checkout(request):
         }
 
         response = requests.post(url, data=body_str, headers=headers)
+        wave_data = response.json() if response.content else {}
 
         res = {
-            'data': response.json()
+            'data': wave_data
         }
+        order_payload = python_data.get('order_payload')
+        wave_session_id = wave_data.get('id') if isinstance(wave_data, dict) else None
+        if response.status_code in (200, 201) and isinstance(order_payload, dict) and wave_session_id:
+            from diabaApp.services.order_payment_service import create_pending_order
+            pending_order = create_pending_order(order_payload, wave_session_id, payment_type='wave')
+            if pending_order:
+                res['order_id'] = f"#{pending_order.order_id}"
+                res['id'] = pending_order.id
+                res['payment_reference'] = wave_session_id
+
         return HttpResponse(JSONRenderer().render(res),content_type='application/json',status=response.status_code)
 
 
@@ -853,24 +864,36 @@ def initiate_bictorys_payment(request):
             )
         )
  
+        order_payload = python_data.get("order_payload")
+        pending_order = None
+        if isinstance(order_payload, dict):
+            from diabaApp.services.order_payment_service import create_pending_order
+            pending_order = create_pending_order(order_payload, payment_reference, payment_type="bictorys")
+            if pending_order and not transaction.order_id:
+                transaction.order = pending_order
+                transaction.save(update_fields=["order"])
+
         # -----------------------------------------
         # Response to React Native
         # -----------------------------------------
- 
+        resp_body = {
+            "success": True,
+            "message": "Payment initiated successfully",
+            "transaction_id": transaction.id,
+            "payment_reference": payment_reference,
+            "bictorys_transaction_id": charge_id,
+            "payment_url": payment_url,
+            "amount": amount,
+            "currency": currency,
+            "is_web_view": is_web_view,
+            "status": "PENDING",
+        }
+        if pending_order:
+            resp_body["order_id"] = f"#{pending_order.order_id}"
+            resp_body["id"] = pending_order.id
+
         return HttpResponse(
-            JSONRenderer().render({
- 
-                "success": True,
-                "message":"Payment initiated successfully",
-                "transaction_id":transaction.id,
-                "payment_reference":payment_reference,
-                "bictorys_transaction_id":charge_id,
-                "payment_url":payment_url,
-                "amount":amount,
-                "currency":currency,
-                "is_web_view":is_web_view,
-                "status":"PENDING"
-            }),
+            JSONRenderer().render(resp_body),
             content_type="application/json",
             status=200
         )
@@ -1721,20 +1744,12 @@ def bictorys_webhook(request):
                 }
             )
 
-            # -------------------------------------
-            # TODO:
-            #
-            # If transaction.order is available,
-            # update the actual order here.
-            #
-            # Example:
-            #
-            # order = transaction.order
-            # order.payment_status = "PAID"
-            # order.status = "CONFIRMED"
-            # order.save()
-            #
-            # -------------------------------------
+            from diabaApp.services.order_payment_service import finalize_pending_order
+            finalize_pending_order(
+                payment_reference,
+                gateway_txn_id=transaction_id,
+                payment_type=payment_type or "bictorys",
+            )
 
             return JsonResponse(
                 {
@@ -1775,6 +1790,8 @@ def bictorys_webhook(request):
                 )
 
             transaction.save()
+            from diabaApp.services.order_payment_service import fail_pending_order
+            fail_pending_order(payment_reference)
 
             print(
                 "BICTORYS PAYMENT FAILED:",
@@ -2978,42 +2995,40 @@ def initiate_stripe_payment(request):
             )
         )
 
+        order_payload = python_data.get("order_payload")
+        pending_order = None
+        if isinstance(order_payload, dict):
+            from diabaApp.services.order_payment_service import create_pending_order
+            pending_order = create_pending_order(
+                order_payload,
+                payment_intent_id or payment_reference,
+                payment_type="stripe",
+            )
+            if pending_order and not transaction.order_id:
+                transaction.order = pending_order
+                transaction.save(update_fields=["order"])
+
         # -----------------------------------------
         # Response to React Native
         # -----------------------------------------
+        stripe_resp = {
+            "success": True,
+            "message": "Stripe payment initiated successfully",
+            "transaction_id": transaction.id,
+            "payment_reference": payment_reference,
+            "stripe_payment_intent_id": payment_intent_id,
+            "client_secret": client_secret,
+            "amount": amount,
+            "currency": currency.upper(),
+            "stripe_amount": stripe_amount,
+            "status": "PENDING",
+        }
+        if pending_order:
+            stripe_resp["order_id"] = f"#{pending_order.order_id}"
+            stripe_resp["id"] = pending_order.id
 
         return HttpResponse(
-            JSONRenderer().render({
-
-                "success": True,
-
-                "message":
-                    "Stripe payment initiated successfully",
-
-                "transaction_id":
-                    transaction.id,
-
-                "payment_reference":
-                    payment_reference,
-
-                "stripe_payment_intent_id":
-                    payment_intent_id,
-
-                "client_secret":
-                    client_secret,
-
-                "amount":
-                    amount,
-
-                "currency":
-                    currency.upper(),
-
-                "stripe_amount":
-                    stripe_amount,
-
-                "status":
-                    "PENDING"
-            }),
+            JSONRenderer().render(stripe_resp),
             content_type="application/json",
             status=200
         )
@@ -3396,6 +3411,13 @@ def stripe_webhook(request):
                 "cash_status",
                 "currency"
             ]
+        )
+
+        from diabaApp.services.order_payment_service import finalize_pending_order
+        finalize_pending_order(
+            transaction.payment_id or transaction.reference_id,
+            gateway_txn_id=payment_intent_id,
+            payment_type="stripe",
         )
 
         print(
@@ -3842,3 +3864,99 @@ def stripe_payment_status(request):
             content_type="application/json",
             status=500
         )
+
+
+@csrf_exempt
+def wave_webhook(request):
+    """
+    POST /api/wave_webhook/
+    Server-to-server Wave Checkout webhook handler with Wave-Signature HMAC verification.
+    Finalizes or fails pending_payment orders idempotently.
+    """
+    if request.method != "POST":
+        return JsonResponse({"success": False, "error": "POST method required"}, status=405)
+
+    signing_secret = getattr(settings, "WAVE_SIGNING_SECRET", None)
+    sig_header = request.headers.get("Wave-Signature") or request.META.get("HTTP_WAVE_SIGNATURE")
+    if signing_secret and sig_header:
+        try:
+            parts = dict(item.split("=", 1) for item in sig_header.split(",") if "=" in item)
+            ts = parts.get("t", "")
+            v1 = parts.get("v1", "")
+            body_str = request.body.decode("utf-8")
+            expected = hmac.new(
+                signing_secret.encode(),
+                f"{ts}{body_str}".encode(),
+                hashlib.sha256,
+            ).hexdigest()
+            if not secrets.compare_digest(v1, expected):
+                return JsonResponse({"success": False, "error": "Invalid Wave signature"}, status=401)
+        except Exception:
+            return JsonResponse({"success": False, "error": "Invalid Wave-Signature header"}, status=400)
+
+    try:
+        payload = json.loads(request.body.decode("utf-8")) if request.body else {}
+    except Exception:
+        return JsonResponse({"success": False, "error": "Invalid JSON payload"}, status=400)
+
+    event_type = str(payload.get("type") or "").lower()
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    session_id = data.get("id") or data.get("checkout_id") or data.get("client_reference")
+    payment_status = str(data.get("payment_status") or "").lower()
+    checkout_status = str(data.get("checkout_status") or "").lower()
+
+    if not session_id:
+        return JsonResponse({"success": False, "error": "Missing Wave session id"}, status=400)
+
+    from diabaApp.services.order_payment_service import finalize_pending_order, fail_pending_order
+    if event_type == "checkout.session.completed" or payment_status == "succeeded" or checkout_status == "complete":
+        finalize_pending_order(session_id, gateway_txn_id=data.get("transaction_id"), payment_type="wave")
+        return JsonResponse({"success": True, "status": "SUCCESS"}, status=200)
+
+    if event_type in ("checkout.session.payment_failed", "checkout.session.expired") or payment_status in ("failed", "cancelled") or checkout_status == "expired":
+        fail_pending_order(session_id)
+        return JsonResponse({"success": True, "status": "FAILED"}, status=200)
+
+    return JsonResponse({"success": True, "status": "PENDING"}, status=200)
+
+
+@csrf_exempt
+def payment_status_view(request):
+    """
+    GET / POST /api/payment_status/
+    Unified payment & order status endpoint for app callback & cold-start recovery.
+    Accepts { reference, order_id } and returns { status: 'paid' | 'pending' | 'failed', order_id, order_status }.
+    """
+    if request.method not in ("GET", "POST"):
+        return HttpResponse(
+            JSONRenderer().render({"status": False, "message": "Method not allowed"}),
+            content_type="application/json",
+            status=405,
+        )
+
+    params = {}
+    if request.method == "POST" and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                params.update(parsed)
+        except Exception:
+            pass
+    for k, v in request.POST.items():
+        params.setdefault(k, v)
+    for k, v in request.GET.items():
+        params.setdefault(k, v)
+
+    reference = params.get("reference") or params.get("payment_reference") or params.get("payment_id")
+    order_id = params.get("order_id") or params.get("id")
+
+    if not reference and not order_id:
+        return HttpResponse(
+            JSONRenderer().render({"status": "pending", "error": "reference or order_id is required"}),
+            content_type="application/json",
+            status=400,
+        )
+
+    from diabaApp.services.order_payment_service import check_and_reconcile_payment_status
+    result = check_and_reconcile_payment_status(reference=reference, order_id=order_id)
+    return HttpResponse(JSONRenderer().render(result), content_type="application/json", status=200)

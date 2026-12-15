@@ -281,6 +281,20 @@ def order_create(request):
         if payment_id:
             payment_id = str(payment_id).strip()
             already_used_order = models.OrderDetail.objects.filter(payment_id=payment_id).first()
+            if already_used_order and already_used_order.status == 'pending_payment':
+                from diabaApp.services.order_payment_service import finalize_pending_order
+                confirmed = finalize_pending_order(payment_id) or already_used_order
+                return HttpResponse(
+                    JSONRenderer().render({
+                        "success": True,
+                        "status": True,
+                        "order_id": confirmed.order_id,
+                        "id": confirmed.id,
+                        "message": "Order confirmed.",
+                    }),
+                    content_type='application/json',
+                    status=200,
+                )
             already_used_txn = models.OrderTransaction.objects.filter(
                 reference_id=payment_id,
                 order__isnull=False
@@ -1453,7 +1467,7 @@ def customer_order_list(request):
 
         check_customer = models.CustomerDetail.objects.filter(id=customer).count()
         if check_customer == 1:
-            order_qs = models.OrderDetail.objects.filter(customer=customer).order_by('-id')
+            order_qs = models.OrderDetail.objects.filter(customer=customer, is_deleted=False).exclude(status='pending_payment').order_by('-id')
 
             if status_filter and status_filter.lower() != 'all':
                 order_qs = order_qs.filter(

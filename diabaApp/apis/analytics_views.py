@@ -1007,7 +1007,9 @@ def admin_dashboard_stats(request):
     d60 = now - timedelta(days=60)
 
     # 1. Revenue & YiwuGo vs Manual share
-    valid_orders = models.OrderDetail.objects.filter(is_deleted=False).exclude(order_status__iexact='failed')
+    valid_orders = models.OrderDetail.objects.filter(is_deleted=False).exclude(
+        Q(order_status__iexact='failed') | Q(status='pending_payment')
+    )
     rev_agg = valid_orders.aggregate(
         total_rev=Coalesce(Sum('total_price'), Value(0)),
         rev_curr_30=Coalesce(Sum('total_price', filter=Q(created_at__gte=d30)), Value(0)),
@@ -1080,7 +1082,7 @@ def admin_dashboard_stats(request):
     cust_growth = _calc_growth_pct(cust_agg['curr_30'] or 0, cust_agg['prev_30'] or 0)
 
     # 5. Orders
-    ord_agg = models.OrderDetail.objects.filter(is_deleted=False).aggregate(
+    ord_agg = models.OrderDetail.objects.filter(is_deleted=False).exclude(status='pending_payment').aggregate(
         total=Count('id'),
         completed=Count('id', filter=Q(order_status__iexact='Completed')),
         pending=Count('id', filter=Q(order_status__iexact='pending')),
@@ -1179,7 +1181,7 @@ def admin_dashboard_orders_graph(request):
     buckets = {lbl: {"label": lbl, "orders": 0, "revenue": 0} for lbl in labels}
     rows = models.OrderDetail.objects.filter(
         is_deleted=False, created_at__gte=start_dt
-    ).values('created_at', 'total_price', 'order_status')
+    ).exclude(status='pending_payment').values('created_at', 'total_price', 'order_status')
 
     for r in rows:
         dt = r['created_at']
@@ -1379,7 +1381,7 @@ def admin_dashboard_overview_lists(request):
     ]
 
     # 3. Order Status Breakdown
-    ord_qs = models.OrderDetail.objects.filter(is_deleted=False)
+    ord_qs = models.OrderDetail.objects.filter(is_deleted=False).exclude(status='pending_payment')
     status_agg = ord_qs.aggregate(
         total=Count('id'),
         completed=Count('id', filter=Q(order_status__iexact='Completed')),
