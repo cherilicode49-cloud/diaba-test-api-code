@@ -243,8 +243,8 @@ def create_wave_checkout(request):
         amount = python_data.get('amount')
         # amount = 1000
         currency = python_data.get('currency', 'XOF')
-        success_url = "https://diaba.store/payment-success/"
-        error_url = "https://diaba.store/payment-failed/"
+        success_url = python_data.get('success_url') or "https://diaba.store/payment-success/"
+        error_url = python_data.get('error_url') or "https://diaba.store/payment-failed/"
         
         if currency != "XOF" and currency != "XAF":
                                 
@@ -1314,6 +1314,8 @@ def bictorys_payment_status(request):
                     "cash_status"
                 ]
             )
+            from diabaApp.services.order_payment_service import fail_pending_order
+            fail_pending_order(transaction.payment_id or transaction.reference_id)
 
         # -----------------------------------------
         # FAILED
@@ -1342,6 +1344,8 @@ def bictorys_payment_status(request):
                     "cash_status"
                 ]
             )
+            from diabaApp.services.order_payment_service import fail_pending_order
+            fail_pending_order(transaction.payment_id or transaction.reference_id)
 
         # -----------------------------------------
         # PENDING
@@ -1359,6 +1363,8 @@ def bictorys_payment_status(request):
                     "cash_status"
                 ]
             )
+            from diabaApp.services.order_payment_service import fail_pending_order
+            fail_pending_order(transaction.payment_id or transaction.reference_id)
 
         # -----------------------------------------
         # Response
@@ -3455,6 +3461,8 @@ def stripe_webhook(request):
                     "cash_status"
                 ]
             )
+            from diabaApp.services.order_payment_service import fail_pending_order
+            fail_pending_order(transaction.payment_id or transaction.reference_id)
 
             return HttpResponse(
                 JSONRenderer().render({
@@ -3523,6 +3531,8 @@ def stripe_webhook(request):
                     "cash_status"
                 ]
             )
+            from diabaApp.services.order_payment_service import fail_pending_order
+            fail_pending_order(transaction.payment_id or transaction.reference_id)
 
             return HttpResponse(
                 JSONRenderer().render({
@@ -3609,6 +3619,8 @@ def stripe_webhook(request):
                     "cash_status"
                 ]
             )
+            from diabaApp.services.order_payment_service import fail_pending_order
+            fail_pending_order(transaction.payment_id or transaction.reference_id)
 
         except models.OrderTransaction.DoesNotExist:
 
@@ -3648,6 +3660,8 @@ def stripe_webhook(request):
                     "cash_status"
                 ]
             )
+            from diabaApp.services.order_payment_service import fail_pending_order
+            fail_pending_order(transaction.payment_id or transaction.reference_id)
 
         except models.OrderTransaction.DoesNotExist:
 
@@ -4108,3 +4122,160 @@ def payment_status_view(request):
     from diabaApp.services.order_payment_service import check_and_reconcile_payment_status
     result = check_and_reconcile_payment_status(reference=reference, order_id=order_id)
     return HttpResponse(JSONRenderer().render(result), content_type="application/json", status=200)
+
+
+# ==============================================================================
+# WEB PAYMENT GATEWAY ENDPOINTS (JWT-authenticated, mirrors mobile gateways)
+# ==============================================================================
+
+from diabaApp.auth_helper import strict_customer_token_required
+
+
+def _prepare_web_payment_request(request, default_success_url=None, default_error_url=None):
+    """
+    Inject authenticated customer context and web defaults into request body
+    before delegating to the standard payment gateway handler.
+    """
+    if request.method == "POST":
+        try:
+            data = JSONParser().parse(io.BytesIO(request.body)) if request.body else {}
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+
+        customer_id = request.customer.id
+        data.setdefault("customer", customer_id)
+        data.setdefault("customer_id", customer_id)
+
+        order_payload = data.get("order_payload")
+        if not isinstance(order_payload, dict) and isinstance(data.get("products"), list) and data.get("products"):
+            order_payload = {
+                "customer": customer_id,
+                "customer_address": data.get("customer_address"),
+                "cargo": data.get("cargo"),
+                "products": data.get("products"),
+                "payment_type": data.get("payment_type"),
+                "currency": data.get("currency") or "XOF",
+                "currency_name": data.get("currency_name") or data.get("currency") or "XOF",
+                "total_price": data.get("total_price") or data.get("amount") or 0,
+                "original_total_amount": data.get("original_total_amount") or data.get("total_price") or data.get("amount") or 0,
+                "original_amount_paid": data.get("original_amount_paid") or data.get("total_price") or data.get("amount") or 0,
+                "discount_price": data.get("discount_price") or 0,
+                "tax_price": data.get("tax_price") or 0,
+                "air_shipping_price": data.get("air_shipping_price") or 0,
+                "ship_shipping_price": data.get("ship_shipping_price") or 0,
+                "express_shipping_price": data.get("express_shipping_price") or 0,
+                "promocodes": data.get("promocodes") or data.get("promocode"),
+                "is_wallet_used": data.get("is_wallet_used", False),
+                "wallet_amount_used": data.get("wallet_amount_used", 0),
+                "order_from": "Web",
+            }
+            data["order_payload"] = order_payload
+        elif isinstance(order_payload, dict):
+            order_payload.setdefault("customer", customer_id)
+            order_payload.setdefault("order_from", "Web")
+
+        if default_success_url and not data.get("success_url") and not data.get("successRedirectUrl"):
+            data["success_url"] = default_success_url
+        if default_error_url and not data.get("error_url") and not data.get("errorRedirectUrl"):
+            data["error_url"] = default_error_url
+
+        request._body = json.dumps(data).encode("utf-8")
+    return request
+
+
+def _link_web_transaction_customer(response, customer_id):
+    """Best-effort link of OrderTransaction.customer_id from web JWT user."""
+    try:
+        if getattr(response, "status_code", None) in (200, 201) and getattr(response, "content", None):
+            payload = json.loads(response.content.decode("utf-8"))
+            txn_id = payload.get("transaction_id")
+            if txn_id:
+                models.OrderTransaction.objects.filter(id=txn_id, customer__isnull=True).update(customer_id=customer_id)
+    except Exception:
+        pass
+    return response
+
+
+@csrf_exempt
+@strict_customer_token_required
+def web_create_wave_checkout(request):
+    """POST /api/web_create_wave_checkout/ - Create Wave Checkout session for web."""
+    if request.method != "POST":
+        return HttpResponse(JSONRenderer().render({"success": False, "error": "POST method required"}), content_type="application/json", status=405)
+    _prepare_web_payment_request(
+        request,
+        default_success_url="https://diaba.store/payment-success/",
+        default_error_url="https://diaba.store/payment-failed/",
+    )
+    return create_wave_checkout(request)
+
+
+@csrf_exempt
+@strict_customer_token_required
+def web_get_wave_checkout_session(request):
+    """POST /api/web_get_wave_checkout_session/ - Retrieve Wave Checkout session status for web."""
+    return get_wave_checkout_session(request)
+
+
+@csrf_exempt
+@strict_customer_token_required
+def web_initiate_bictorys_payment(request):
+    """POST /api/web_initiate_bictorys_payment/ - Initiate Bictorys checkout for web."""
+    if request.method != "POST":
+        return HttpResponse(JSONRenderer().render({"success": False, "error": "POST method required"}), content_type="application/json", status=405)
+    _prepare_web_payment_request(
+        request,
+        default_success_url="https://diaba.store/payment-success/",
+        default_error_url="https://diaba.store/payment-failed/",
+    )
+    resp = initiate_bictorys_payment(request)
+    return _link_web_transaction_customer(resp, request.customer.id)
+
+
+@csrf_exempt
+@strict_customer_token_required
+def web_bictorys_payment_status(request):
+    """POST /api/web_bictorys_payment_status/ - Check Bictorys payment status for web."""
+    return bictorys_payment_status(request)
+
+
+@csrf_exempt
+@strict_customer_token_required
+def web_initiate_bictorys_payment_for_inquiry(request):
+    """POST /api/web_initiate_bictorys_payment_for_inquiry/ - Initiate Bictorys checkout for web inquiry."""
+    if request.method != "POST":
+        return HttpResponse(JSONRenderer().render({"success": False, "error": "POST method required"}), content_type="application/json", status=405)
+    _prepare_web_payment_request(
+        request,
+        default_success_url="https://diaba.store/inquiry-success/",
+        default_error_url="https://diaba.store/inquiry-failed/",
+    )
+    resp = initiate_bictorys_payment_for_inquiry(request)
+    return _link_web_transaction_customer(resp, request.customer.id)
+
+
+@csrf_exempt
+@strict_customer_token_required
+def web_initiate_stripe_payment(request):
+    """POST /api/web_initiate_stripe_payment/ - Initiate Stripe PaymentIntent for web."""
+    if request.method != "POST":
+        return HttpResponse(JSONRenderer().render({"success": False, "error": "POST method required"}), content_type="application/json", status=405)
+    _prepare_web_payment_request(request)
+    resp = initiate_stripe_payment(request)
+    return _link_web_transaction_customer(resp, request.customer.id)
+
+
+@csrf_exempt
+@strict_customer_token_required
+def web_stripe_payment_status(request):
+    """POST /api/web_stripe_payment_status/ - Check Stripe payment status for web."""
+    return stripe_payment_status(request)
+
+
+@csrf_exempt
+@strict_customer_token_required
+def web_payment_status(request):
+    """GET / POST /api/web_payment_status/ - Unified payment & order status lookup for web."""
+    return payment_status_view(request)

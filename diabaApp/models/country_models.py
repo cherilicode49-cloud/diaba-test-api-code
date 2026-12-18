@@ -101,3 +101,27 @@ class CountryPort(models.Model):
     def __str__(self):
         return f"{self.country.country_name if self.country else ''} - {self.port_name}"
 
+
+from django.core.cache import cache
+from django.db.models.signals import post_delete, post_save
+from django.dispatch import receiver
+
+
+def clear_currency_rate_cache():
+    """Invalidate cached country rate/currency symbol entries when rates or countries change."""
+    names = set(CountryWithCurrency.objects.values_list('country_name', flat=True))
+    names.add('Egypt')
+    keys = []
+    for name in names:
+        if name:
+            keys.append(f'country_rate_info_{name}')
+            keys.append(f'curr_sym_{name}')
+    if keys:
+        cache.delete_many(keys)
+
+
+@receiver([post_save, post_delete], sender=CurrencyConverter)
+@receiver([post_save, post_delete], sender=CountryWithCurrency)
+def _invalidate_currency_cache_on_change(sender, **kwargs):
+    clear_currency_rate_cache()
+

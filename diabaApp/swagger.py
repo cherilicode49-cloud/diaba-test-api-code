@@ -64,6 +64,14 @@ TOKEN_REQUIRED_PATHS = {
     '/api/initiate_bictorys_payment/',
     '/api/payment_status/',
     '/api/initiate_stripe_payment/',
+    '/api/web_create_wave_checkout/',
+    '/api/web_get_wave_checkout_session/',
+    '/api/web_initiate_bictorys_payment/',
+    '/api/web_bictorys_payment_status/',
+    '/api/web_initiate_bictorys_payment_for_inquiry/',
+    '/api/web_initiate_stripe_payment/',
+    '/api/web_stripe_payment_status/',
+    '/api/web_payment_status/',
     # Inquiries & Container Requests
     '/api/inquiry_order_create/',
     '/api/all_order_inquiry_list_app/',
@@ -94,6 +102,8 @@ DUAL_MODE_PATHS = {
     '/api/app_dashboard/': 'Guest: Default public home feed. Authenticated (with Bearer Token): Enriches feed with country-specific context and personalized deals.',
     '/api/product_detail_app/': 'Guest: Standard public product details. Authenticated (with Bearer Token): Includes customer status flags (is_in_wishlist, is_in_cart).',
     '/api/customer_wishlist_cart_list/': 'Guest: Uses local storage on client. Authenticated (with Bearer Token): Synchronizes and returns server-persisted user cart and wishlist.',
+    '/api/customer_port_list/': 'Guest: Resolves country via query/body parameters (country_id, countryCode, mobileNumber, countryName, currencyCode) or IP. Authenticated (with Bearer Token): Resolves country from the authenticated customer profile.',
+    '/api/web_recent_products/': 'Guest: Uses product_ids query param or falls back to recent active products. Authenticated (with Bearer Token): Persists and returns user recently viewed products.',
 }
 
 PUBLIC_PATHS = {
@@ -126,7 +136,12 @@ PUBLIC_PATHS = {
     '/api/countrywithcurrency_list_admin/',
     '/api/container_terms_list_app/',
     '/api/container_booking_fees_list/',
+    '/api/all_money_network_list/',
     '/api/money_network_list/',
+    '/api/web_payment_partner_banners/',
+    '/api/web_home_banners/',
+    '/api/web_new_arrivals/',
+    '/api/web_explore_products/',
     '/api/promocode_list/',
     '/api/app_setting/',
     '/api/inquiry_setting/',
@@ -166,6 +181,7 @@ MODULE_MAPPING = {
     'graph_views.py': 'Graphs & Statistics',
     'inquiry_views.py': 'Inquiry & Terms',
     'banner_views.py': 'Banners & Marketing',
+    'web_home_views.py': 'Web Home',
     'activity_views.py': 'User Activity & Tracking',
     'third_party_product_views.py': 'Third Party & Yiwugo Products',
     'transaction_views.py': 'Vendor Transactions',
@@ -1097,6 +1113,33 @@ def build_openapi_spec(base_url=""):
                         }
                     }
                 }
+            elif path == '/api/all_money_network_list/':
+                operation['responses']['200'] = {
+                    'description': 'All countries with their available money networks',
+                    'content': {
+                        'application/json': {
+                            'schema': {
+                                'type': 'object',
+                                'properties': {
+                                    'data': {
+                                        'type': 'array',
+                                        'items': {
+                                            'type': 'object',
+                                            'properties': {
+                                                'title': {'type': 'string', 'example': 'Senegal'},
+                                                'key': {'type': 'string', 'example': 'SN'},
+                                                'options': {
+                                                    'type': 'array',
+                                                    'items': {'type': 'object'},
+                                                },
+                                            },
+                                        },
+                                    },
+                                },
+                            }
+                        }
+                    }
+                }
             elif path == '/api/delivery_day_detail_delete_admin/':
                 operation['responses']['200'] = {
                     'description': 'Deletion confirmation',
@@ -1185,6 +1228,18 @@ def build_openapi_spec(base_url=""):
                     query_params_list = ['page_number', 'row_data', 'search_key', 'status']
                 elif path == '/api/all_subcategory_list/':
                     query_params_list = ['page_number', 'row_data', 'search_key', 'category_id', 'status']
+                elif path == '/api/customer_port_list/':
+                    query_params_list = ['customer_id', 'country_id', 'countryCode', 'mobileNumber', 'countryName', 'currencyCode', 'ip_address']
+                elif path == '/api/web_payment_status/':
+                    query_params_list = ['reference', 'payment_reference', 'payment_id', 'order_id']
+                elif path == '/api/web_recent_products/':
+                    query_params_list = ['product_ids', 'limit', 'currencyCode', 'countryName', 'countryCallingCode']
+                elif path == '/api/web_new_arrivals/':
+                    query_params_list = ['page_number', 'row_data', 'currencyCode', 'countryName', 'countryCallingCode', 'category_id', 'subcategory_id', 'search']
+                elif path == '/api/web_explore_products/':
+                    query_params_list = ['type', 'limit', 'category_limit', 'currencyCode', 'countryName', 'countryCallingCode']
+                elif path == '/api/web_home_banners/':
+                    query_params_list = ['language', 'banner_type']
 
             for qp in query_params_list:
                 p_schema = guess_type_and_schema(qp)
@@ -1257,6 +1312,33 @@ def build_openapi_spec(base_url=""):
                     all_body = ['page_number', 'row_data', 'search_key', 'status']
                 if path == '/api/all_subcategory_list/':
                     all_body = ['page_number', 'row_data', 'search_key', 'category_id', 'status']
+                if path == '/api/customer_port_list/':
+                    all_body = ['customer_id', 'country_id', 'countryCode', 'mobileNumber', 'countryName', 'currencyCode', 'ip_address']
+                if path == '/api/web_create_wave_checkout/':
+                    all_body = ['amount', 'currency', 'success_url', 'error_url', 'order_payload']
+                if path == '/api/web_get_wave_checkout_session/':
+                    all_body = ['id']
+                if path in ['/api/web_initiate_bictorys_payment/', '/api/web_initiate_bictorys_payment_for_inquiry/']:
+                    all_body = ['amount', 'currency', 'countryCode', 'payment_type', 'success_url', 'error_url', 'order_payload', 'inquiry_id']
+                if path == '/api/web_bictorys_payment_status/':
+                    all_body = ['payment_reference']
+                if path == '/api/web_initiate_stripe_payment/':
+                    all_body = ['amount', 'currency', 'payment_method', 'order_payload']
+                if path == '/api/web_stripe_payment_status/':
+                    all_body = ['payment_intent_id', 'payment_reference']
+                if path == '/api/web_payment_status/':
+                    all_body = ['reference', 'payment_reference', 'payment_id', 'order_id']
+                if path == '/api/web_recent_products/':
+                    all_body = ['product_id', 'device_id', 'device_type']
+                if path == '/api/web_new_arrivals/':
+                    all_body = ['page_number', 'row_data', 'currencyCode', 'countryName', 'countryCallingCode', 'category_id', 'subcategory_id', 'search']
+                if path == '/api/web_home_banners/':
+                    all_body = ['language', 'banner_type']
+                if path == '/api/banner_create_update/':
+                    all_body = ['banner_type', 'language', 'banner_for', 'title', 'status']
+                    files = ['image']
+                if path in ['/api/banner_list_admin/', '/api/banner_list_app/']:
+                    all_body = ['banner_for']
                 if path == '/api/web_product_inquiry_create/':
                     all_body = [
                         'product_name', 'description', 'quantity', 'currency',

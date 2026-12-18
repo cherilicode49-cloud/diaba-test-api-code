@@ -259,6 +259,43 @@ def _rank_and_order(queryset, raw, term_groups, default_rank=30, include_cat_tag
     )
 
 
+def _order_by_id_list(qs, ordered_ids):
+    """Order queryset to match an explicit list of product IDs."""
+    order_whens = [When(id=pid, then=Value(idx)) for idx, pid in enumerate(ordered_ids)]
+    return (
+        qs.filter(id__in=ordered_ids)
+        .annotate(
+            ai_rank=Case(
+                *order_whens,
+                default=Value(len(ordered_ids)),
+                output_field=IntegerField(),
+            )
+        )
+        .distinct()
+        .order_by("ai_rank")
+    )
+
+
+def _get_semantic_ids(raw, top_k=30):
+    """Use configured semantic embeddings; only fall back to legacy CLIP store if unconfigured."""
+    try:
+        from diabaApp.services.semantic_search_service import (
+            ai_related_product_ids,
+            is_semantic_search_configured,
+        )
+        if is_semantic_search_configured():
+            return ai_related_product_ids(raw, top_k=top_k) or []
+    except Exception as exc:
+        logger.warning("Semantic embedding search error: %s", exc)
+
+    try:
+        from diabaApp.faiss_store import ai_semantic_search_ids
+        return ai_semantic_search_ids(raw, top_k=top_k) or []
+    except Exception as exc:
+        logger.warning("CLIP semantic search fallback error: %s", exc)
+        return []
+
+
 def smart_product_search(search_text, base_queryset=None, limit=None, enable_ai=True, return_ids=False, enable_fuzzy=True):
     """
     Tiered multi-field, bilingual, typo-tolerant product search:
@@ -278,7 +315,33 @@ def smart_product_search(search_text, base_queryset=None, limit=None, enable_ai=
             return list(res.values_list("id", flat=True))
         return result[:limit] if limit else result
 
-    def _pick(tier_qs):
+    is_gibberish = bool(re.search(r"([a-zA-Z])\1{3,}", raw))
+
+    def _pick(tier_qs, blend_ai=True):
+        if blend_ai and enable_ai and not is_gibberish:
+            max_direct = limit if limit is not None else 50
+            direct_ids = list(tier_qs.values_list("id", flat=True)[:max_direct])
+            if not direct_ids:
+                return None
+            if limit is None or len(direct_ids) < limit:
+                ai_ids = _get_semantic_ids(raw, top_k=limit or 40)
+                if ai_ids:
+                    direct_set = set(direct_ids)
+                    extra_ids = [pid for pid in ai_ids if pid not in direct_set]
+                    if extra_ids:
+                        combined_ids = direct_ids + extra_ids
+                        if limit is not None:
+                            combined_ids = combined_ids[:limit]
+                        if return_ids:
+                            return combined_ids
+                        combined_qs = _order_by_id_list(qs, combined_ids)
+                        return list(combined_qs[:limit]) if limit is not None else combined_qs
+            if return_ids:
+                return direct_ids
+            if limit is not None:
+                return list(tier_qs[:limit])
+            return tier_qs
+
         if return_ids:
             sliced = tier_qs[:limit] if limit is not None else tier_qs
             ids = list(sliced.values_list("id", flat=True))
@@ -371,7 +434,7 @@ def smart_product_search(search_text, base_queryset=None, limit=None, enable_ai=
         return [] if return_ids else qs.none()
 
     # Skip fuzzy/AI guessing for obvious keyboard-mash / repeated-character gibberish (e.g. "ssssssddddd")
-    if re.search(r"([a-zA-Z])\1{3,}", raw):
+    if is_gibberish:
         return [] if return_ids else qs.none()
 
     # 5. Typo-tolerant fallback using TrigramWordSimilarity across core indexed/short fields (no M2M tag join)
@@ -392,24 +455,13 @@ def smart_product_search(search_text, base_queryset=None, limit=None, enable_ai=
         if hit is not None:
             return hit
 
-    # 6. AI Multimodal Semantic Search (CLIP text-to-text + text-to-image via FAISS)
+    # 6. AI Semantic Search fallback (cloud embeddings or CLIP text-to-text + text-to-image via FAISS)
     if enable_ai:
-        try:
-            from diabaApp.faiss_store import ai_semantic_search_ids
-            ai_ids = ai_semantic_search_ids(raw, top_k=limit or 30)
-            if ai_ids:
-                order_whens = [When(id=pid, then=Value(idx)) for idx, pid in enumerate(ai_ids)]
-                ai_qs = (
-                    qs.filter(id__in=ai_ids)
-                    .annotate(ai_rank=Case(*order_whens, default=Value(len(ai_ids)), output_field=IntegerField()))
-                    .distinct()
-                    .order_by("ai_rank")
-                )
-                hit = _pick(ai_qs)
-                if hit is not None:
-                    return hit
-        except Exception as exc:
-            logger.warning("AI semantic search fallback error: %s", exc)
+        ai_ids = _get_semantic_ids(raw, top_k=limit or 30)
+        if ai_ids:
+            hit = _pick(_order_by_id_list(qs, ai_ids), blend_ai=False)
+            if hit is not None:
+                return hit
 
     if not enable_fuzzy or fuzzy_qs is None:
         return [] if return_ids else qs.none()

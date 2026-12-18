@@ -380,7 +380,7 @@ def check_and_reconcile_payment_status(reference=None, order_id=None):
     if reference:
         txn = models.OrderTransaction.objects.filter(reference_id=str(reference).strip()).first()
 
-    print("order", order, order.status)
+    print("order", order, order.status if order else None)
     if order:
         if order.status == "completed" and order.order_status != "pending_payment":
             return {

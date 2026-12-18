@@ -35,6 +35,8 @@ from diabaApp.apis.banner_views import *
 from diabaApp.apis.container_views import *
 from diabaApp.apis.activity_views import *
 from diabaApp.apis.wallet_views import *
+from diabaApp.apis.web_home_views import *
+from diabaApp.apis.home_views import *
 from diabaApp.apis.third_party_product_views import fetch_third_party_products, compare_product_flow, import_yuwi_go_products, sync_third_party_products
 from diabaApp.swagger import swagger_ui_html, redoc_ui_html, openapi_schema_json, openapi_schema_refresh
 from diabaApp.auth_helper import token_refresh_api
@@ -112,6 +114,10 @@ urlpatterns = [
     path('api/web_subcategory_list/', web_subcategory_list, name='web_subcategory_list'),
     path('api/web_product_list/', web_product_list, name='web_product_list'),
     path('api/web_product_detail/', web_product_detail, name='web_product_detail'),
+    path('api/web_payment_partner_banners/', web_payment_partner_banners, name='web_payment_partner_banners'),
+    path('api/web_recent_products/', web_recent_products, name='web_recent_products'),
+    path('api/web_new_arrivals/', web_new_arrivals, name='web_new_arrivals'),
+    path('api/web_explore_products/', web_explore_products, name='web_explore_products'),
     path('api/category_with_subcategory_data/',category_with_subcategory_data, name='category_with_subcategory_data'),  #done
     path('api/category_update/',category_update, name='category_update'), #done
     path('api/category_delete/',category_delete, name='category_delete'), #done
@@ -208,6 +214,10 @@ urlpatterns = [
     ### APP 
     path('api/app_dashboard/',app_dashboard, name='app_dashboard'), #done
     path('api/app_dashboard_category/',app_dashboard_category, name='app_dashboard_category'), #done
+    path('api/app_home_banners/', app_home_banners, name='app_home_banners'),
+    path('api/app_home_banners', app_home_banners),
+    path('api/app_home_feed/', app_home_feed, name='app_home_feed'),
+    path('api/app_home_feed', app_home_feed),
 
     
     #### Wishlist & Cart
@@ -365,6 +375,16 @@ urlpatterns = [
     path("api/wave_webhook/", wave_webhook, name="wave_webhook"),
     path("api/payment_status/", payment_status_view, name="payment_status"),
     path("api/stripe_payment_status/",stripe_payment_status,name="stripe_payment_status"),
+
+    ### Web Payment Gateway
+    path("api/web_create_wave_checkout/", web_create_wave_checkout, name="web_create_wave_checkout"),
+    path("api/web_get_wave_checkout_session/", web_get_wave_checkout_session, name="web_get_wave_checkout_session"),
+    path("api/web_initiate_bictorys_payment/", web_initiate_bictorys_payment, name="web_initiate_bictorys_payment"),
+    path("api/web_bictorys_payment_status/", web_bictorys_payment_status, name="web_bictorys_payment_status"),
+    path("api/web_initiate_bictorys_payment_for_inquiry/", web_initiate_bictorys_payment_for_inquiry, name="web_initiate_bictorys_payment_for_inquiry"),
+    path("api/web_initiate_stripe_payment/", web_initiate_stripe_payment, name="web_initiate_stripe_payment"),
+    path("api/web_stripe_payment_status/", web_stripe_payment_status, name="web_stripe_payment_status"),
+    path("api/web_payment_status/", web_payment_status, name="web_payment_status"),
 
     ### Transaction 
     
@@ -611,6 +631,7 @@ urlpatterns = [
     path('api/banner_create_update/',banner_create_update, name='banner_create_update'), #done
     path('api/banner_list_admin/',banner_list_admin, name='banner_list_admin'), #done
     path('api/banner_list_app/',banner_list_app, name='banner_list_app'), #done
+    path('api/web_home_banners/', web_home_banners, name='web_home_banners'),
     
     ## Container Request  
     path('api/container_request_create/',container_request_create, name='container_request_create'), #done

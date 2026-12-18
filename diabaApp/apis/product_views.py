@@ -23,6 +23,8 @@ import json
 from collections import Counter, defaultdict
 import numpy as np
 import re
+import unicodedata
+import difflib
 from django.core.cache import cache
 from openpyxl import load_workbook
 from django.core.files.storage import default_storage as fs
@@ -5032,7 +5034,7 @@ def bulk_upload_submit(request):
             if val is None:
                 return default
             try:
-                cleaned = str(val).replace(',', '').strip()
+                cleaned = re.sub(r'\s+', '', str(val)).replace(',', '')
                 return float(cleaned) if cleaned != '' else default
             except (ValueError, TypeError):
                 return default
@@ -5041,10 +5043,26 @@ def bulk_upload_submit(request):
             if val is None:
                 return default
             try:
-                cleaned = str(val).replace(',', '').strip()
+                cleaned = re.sub(r'\s+', '', str(val)).replace(',', '')
                 return int(float(cleaned)) if cleaned != '' else default
             except (ValueError, TypeError):
                 return default
+
+        import_currency = str(python_data.get('currency') or 'XOF').strip().upper()
+        if import_currency in ('CFA', 'FCFA'):
+            import_currency = 'XOF'
+        conversion_rate = 1.0
+        if import_currency != 'USD':
+            curr_obj = models.CurrencyConverter.objects.filter(currency_code=import_currency).first()
+            if curr_obj and curr_obj.system_rate and float(curr_obj.system_rate) > 0:
+                conversion_rate = float(curr_obj.system_rate)
+            elif import_currency == 'XOF':
+                conversion_rate = 589.0
+
+        def to_usd(amount_val):
+            if conversion_rate > 0 and import_currency != 'USD':
+                return round(float(amount_val) / conversion_rate, 8)
+            return round(float(amount_val), 8)
 
         def get_val(r, idx, default=None):
             if len(r) > idx and r[idx] is not None:
@@ -5075,8 +5093,10 @@ def bulk_upload_submit(request):
             product_name = safe_str(get_val(row, 7))
             description = safe_str(get_val(row, 8))
 
-            price = safe_float(get_val(row, 9), 0.0)
-            final_price = safe_float(get_val(row, 10), price)
+            cfa_price = safe_float(get_val(row, 9), 0.0)
+            cfa_final_price = safe_float(get_val(row, 10), cfa_price)
+            price = to_usd(cfa_price)
+            final_price = to_usd(cfa_final_price)
             min_order_quantity = safe_int(get_val(row, 11), 1)
             if min_order_quantity < 1:
                 min_order_quantity = 1
@@ -6193,16 +6213,105 @@ def get_product_data_update(request):
         return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status = 200)
 
 
+def _normalize_unaccent(text):
+    """Lowercase, strip accents (NFKD), and collapse whitespace for tag search."""
+    if not text:
+        return ""
+    nfkd = unicodedata.normalize('NFKD', str(text))
+    stripped = ''.join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return re.sub(r'\s+', ' ', stripped).strip().lower()
+
+
+def _fuzzy_tag_score(norm_query, raw_candidate):
+    """
+    Score how well a tag/category matches the search query, supporting:
+    - Exact & prefix/substring unaccented matches
+    - Repeated-character typo collapsing (e.g. 'shooes' -> 'shoes')
+    - Word-level and full-string fuzzy similarity (spelling mistakes)
+    """
+    norm_cand = _normalize_unaccent(raw_candidate)
+    if not norm_cand or not norm_query:
+        return 0.0
+
+    if norm_cand == norm_query:
+        return 1.0
+    if norm_cand.startswith(norm_query):
+        return 0.95
+    if norm_query in norm_cand:
+        return 0.90
+
+    collapsed_q = re.sub(r'(.)\1+', r'\1', norm_query)
+    collapsed_c = re.sub(r'(.)\1+', r'\1', norm_cand)
+    if collapsed_q and (collapsed_q == collapsed_c or collapsed_q in collapsed_c):
+        return 0.85
+
+    best_ratio = difflib.SequenceMatcher(None, norm_query, norm_cand).ratio()
+    if collapsed_q and collapsed_c:
+        best_ratio = max(best_ratio, difflib.SequenceMatcher(None, collapsed_q, collapsed_c).ratio())
+
+    cand_words = re.split(r'[\s\-_/]+', norm_cand)
+    query_words = re.split(r'[\s\-_/]+', norm_query)
+    for qw in query_words:
+        if not qw:
+            continue
+        qw_collapsed = re.sub(r'(.)\1+', r'\1', qw)
+        word_best = 0.0
+        for cw in cand_words:
+            if not cw:
+                continue
+            if cw.startswith(qw) or qw in cw:
+                word_best = max(word_best, 0.88)
+                continue
+            cw_collapsed = re.sub(r'(.)\1+', r'\1', cw)
+            if qw_collapsed == cw_collapsed or qw_collapsed in cw_collapsed:
+                word_best = max(word_best, 0.82)
+                continue
+            r = max(
+                difflib.SequenceMatcher(None, qw, cw).ratio(),
+                difflib.SequenceMatcher(None, qw_collapsed, cw_collapsed).ratio(),
+            )
+            word_best = max(word_best, r)
+        best_ratio = max(best_ratio, word_best)
+
+    threshold = 0.55 if len(norm_query) >= 4 else 0.65
+    return best_ratio if best_ratio >= threshold else 0.0
+
+
 @csrf_exempt
 def all_product_tag_list(request):
-    json_data = request.body
-    stream = io.BytesIO(json_data)
-    python_data = JSONParser().parse(stream)
+    try:
+        python_data = JSONParser().parse(io.BytesIO(request.body)) if request.body else {}
+    except Exception:
+        python_data = {}
+    if not isinstance(python_data, dict):
+        python_data = {}
 
-    page_number = int(python_data.get('page_number', 1))
-    row_size = int(python_data.get('row_data', 10))
+    try:
+        page_number = max(int(python_data.get('page_number', 1)), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = max(int(python_data.get('row_data', 10)), 1)
+    except (ValueError, TypeError):
+        row_size = 10
 
-    cache_key = f"product_tags_page_{page_number}_size_{row_size}"
+    search = (
+        python_data.get('search')
+        or python_data.get('search_key')
+        or python_data.get('q')
+        or python_data.get('keyword')
+        or request.GET.get('search')
+        or ''
+    )
+    search_str = str(search).strip() if search not in [None, '', 'null', 'None'] else ''
+    norm_query = _normalize_unaccent(search_str)
+
+    if norm_query:
+        import hashlib
+        q_hash = hashlib.md5(norm_query.encode('utf-8')).hexdigest()[:12]
+        cache_key = f"product_tags_page_{page_number}_size_{row_size}_q_{q_hash}"
+    else:
+        cache_key = f"product_tags_page_{page_number}_size_{row_size}"
 
     # Check cache first
     cached_data = cache.get(cache_key)
@@ -6216,9 +6325,33 @@ def all_product_tag_list(request):
     last_row = row_size * page_number
     first_row = last_row - row_size
 
-    total_tags = models.ProductTag.objects.count()
+    if norm_query:
+        rows = models.ProductTag.objects.select_related('category').values_list(
+            'id', 'tag', 'category__category', 'category__category_french'
+        )
+        scored = []
+        for tag_id, tag_val, cat_en, cat_fr in rows:
+            s_tag = _fuzzy_tag_score(norm_query, tag_val)
+            s_cat_en = _fuzzy_tag_score(norm_query, cat_en) * 0.85 if cat_en else 0.0
+            s_cat_fr = _fuzzy_tag_score(norm_query, cat_fr) * 0.85 if cat_fr else 0.0
+            best = max(s_tag, s_cat_en, s_cat_fr)
+            if best > 0.0:
+                scored.append((best, tag_id))
 
-    all_product = models.ProductTag.objects.all().order_by('-id')[first_row:last_row]
+        scored.sort(key=lambda item: (-item[0], -item[1]))
+        total_tags = len(scored)
+        page_ids = [tid for _, tid in scored[first_row:last_row]]
+        if page_ids:
+            objs_by_id = {
+                obj.id: obj
+                for obj in models.ProductTag.objects.select_related('category').filter(id__in=page_ids)
+            }
+            all_product = [objs_by_id[tid] for tid in page_ids if tid in objs_by_id]
+        else:
+            all_product = []
+    else:
+        total_tags = models.ProductTag.objects.count()
+        all_product = models.ProductTag.objects.select_related('category').all().order_by('-id')[first_row:last_row]
 
     serializer = ProductTagSerializer(all_product, many=True).data
 

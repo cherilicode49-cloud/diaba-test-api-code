@@ -23,6 +23,7 @@ IMAGE_URL = settings.IMAGE_URL
 
 @csrf_exempt
 def all_money_network_list(request):
+    """Return all countries and their configured money network options."""
     list_data = []
     all_country = models.CountryMoneyNetwork.objects.all()
     for country in all_country:

@@ -125,7 +125,11 @@ admin.site.register(models.OrderPaymentReceivingBankDetail)
 admin.site.register(models.ProductType)
 admin.site.register(models.ProductPackagingBy)
 admin.site.register(models.ProductRequestTransaction)
-admin.site.register(models.BannerContent)
+class BannerContentAdmin(admin.ModelAdmin):
+    list_display = ('id', 'banner_type', 'language', 'banner_for', 'title', 'redirect_data', 'status')
+    list_filter = ('banner_type', 'language', 'banner_for', 'status')
+
+admin.site.register(models.BannerContent, BannerContentAdmin)
 admin.site.register(models.ContainerTerms)
 admin.site.register(models.ContainerBookingFee)
 admin.site.register(models.UserActivity)

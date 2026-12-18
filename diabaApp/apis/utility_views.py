@@ -189,6 +189,33 @@ def bulk_import(request):
 
     product_sheet = workbook["product"]
 
+    import_currency = (
+        request.POST.get("currency")
+        or request.GET.get("currency")
+        or "XOF"
+    ).strip().upper()
+    if import_currency in ("CFA", "FCFA"):
+        import_currency = "XOF"
+
+    conversion_rate = 1.0
+    if import_currency != "USD":
+        curr_obj = models.CurrencyConverter.objects.filter(currency_code=import_currency).first()
+        if curr_obj and curr_obj.system_rate and float(curr_obj.system_rate) > 0:
+            conversion_rate = float(curr_obj.system_rate)
+        elif import_currency == "XOF":
+            conversion_rate = 589.0
+
+    def _to_usd(raw_val):
+        if raw_val is None or str(raw_val).strip() in ("", "None", "null"):
+            return None
+        try:
+            num = float(str(raw_val).replace(",", "").strip())
+            if conversion_rate > 0 and import_currency != "USD":
+                return round(num / conversion_rate, 6)
+            return round(num, 6)
+        except (ValueError, TypeError):
+            return None
+
     from collections import defaultdict
     specs_by_pid = defaultdict(list)
     if "otherspecification" in workbook.sheetnames:
@@ -297,6 +324,9 @@ def bulk_import(request):
                 product_name_data = product_name_str[:3].upper()
                 product_code = f"{category_name}_{subcategory_name}_{product_name_data}_{random_number}"
 
+                usd_price = _to_usd(price)
+                usd_final_price = _to_usd(final_price)
+
                 product_create = models.ProductDetail.objects.create(
                     product_name=product_name_str,
                     product_name_french=product_name_french,
@@ -325,9 +355,9 @@ def bulk_import(request):
                     product_image_2=download_image(product_image_2),
                     product_image_3=download_image(product_image_3),
                     product_image_4=download_image(product_image_4),
-                    price=price,
+                    price=usd_price,
                     discount=discount,
-                    final_price=final_price,
+                    final_price=str(usd_final_price) if usd_final_price is not None else None,
                     status='Inactive',
                     product_verification='Approved',
                     shipping_via=shipping_via,
@@ -362,13 +392,14 @@ def bulk_import(request):
                         status=m_status or 'Active',
                     )
                     for _, v_name, v_name_french, v_image, v_price in variants_by_mid.get(unique_model_id, []):
+                        usd_v_price = _to_usd(v_price)
                         models.ProductModelVariant.objects.create(
                             product_id=product_create.id,
                             model_id=product_model.id,
                             name=v_name,
                             name_french=v_name_french,
                             image=download_image(v_image),
-                            price=v_price,
+                            price=usd_v_price,
                             variant_verification='Approved',
                             status='Active',
                         )
@@ -384,6 +415,8 @@ def bulk_import(request):
     res = {
         'status': len(errors) == 0,
         'message': 'Bulk Import Successfull' if not errors else 'Bulk Import Completed With Errors',
+        'source_currency': import_currency,
+        'conversion_rate': conversion_rate,
         'created_count': len(created_product_ids),
         'failed_count': len(errors),
         'created_product_ids': created_product_ids,
