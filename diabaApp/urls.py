@@ -58,6 +58,7 @@ urlpatterns = [
     path('api/web_logout/', web_logout, name='web_logout'),
     path('api/web_product_inquiry_create/', web_product_inquiry_create, name='web_product_inquiry_create'),
     path('api/web_customer_inquiry_list/', web_customer_inquiry_list, name='web_customer_inquiry_list'),
+    path('api/web_customer_order_list/', web_customer_order_list, name='web_customer_order_list'),
     path('api/web_container_request_create/', web_container_request_create, name='web_container_request_create'),
     path('api/web_customer_container_request_list/', web_customer_container_request_list, name='web_customer_container_request_list'),
     path('api/web_wishlist_toggle/', web_wishlist_toggle, name='web_wishlist_toggle'),
@@ -114,6 +115,9 @@ urlpatterns = [
     path('api/web_subcategory_list/', web_subcategory_list, name='web_subcategory_list'),
     path('api/web_product_list/', web_product_list, name='web_product_list'),
     path('api/web_product_detail/', web_product_detail, name='web_product_detail'),
+    path('api/web_search_suggestions/', web_search_suggestions, name='web_search_suggestions'),
+    path('api/web_search_results/', web_search_results, name='web_search_results'),
+    path('api/web_search_by_image/', web_search_by_image, name='web_search_by_image'),
     path('api/web_payment_partner_banners/', web_payment_partner_banners, name='web_payment_partner_banners'),
     path('api/web_recent_products/', web_recent_products, name='web_recent_products'),
     path('api/web_new_arrivals/', web_new_arrivals, name='web_new_arrivals'),
@@ -245,6 +249,12 @@ urlpatterns = [
     path('api/calculate_wallet_redemption', calculate_wallet_redemption),
     path('api/admin_customer_wallet_list/', admin_customer_wallet_list, name='admin_customer_wallet_list'),
     path('api/admin_customer_wallet_list', admin_customer_wallet_list),
+    ### Web Wallet (JWT-authenticated)
+    path('api/web_wallet_balance/', web_wallet_balance, name='web_wallet_balance'),
+    path('api/web_eligible_inquiries_for_wallet/', web_eligible_inquiries_for_wallet, name='web_eligible_inquiries_for_wallet'),
+    path('api/web_transfer_inquiry_to_wallet/', web_transfer_inquiry_to_wallet, name='web_transfer_inquiry_to_wallet'),
+    path('api/web_wallet_transaction_history/', web_wallet_transaction_history, name='web_wallet_transaction_history'),
+    path('api/web_calculate_wallet_redemption/', web_calculate_wallet_redemption, name='web_calculate_wallet_redemption'),
 
 
     path('api/cash_status_update/',cash_status_update, name='cash_status_update'), #done

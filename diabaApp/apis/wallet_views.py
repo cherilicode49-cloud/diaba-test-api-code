@@ -4,6 +4,7 @@ from rest_framework.renderers import JSONRenderer
 from rest_framework.parsers import JSONParser
 from django.http import HttpResponse
 import io
+import json
 import math, random
 from datetime import datetime
 from django.utils import timezone
@@ -686,3 +687,88 @@ def admin_customer_wallet_list(request):
 
     res = {'status': False, 'message': 'Invalid request method.'}
     return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=405)
+
+
+# ==============================================================================
+# WEB WALLET ENDPOINTS (JWT-authenticated, isolated from mobile app endpoints)
+# ==============================================================================
+
+from diabaApp.auth_helper import strict_customer_token_required
+
+
+def _delegate_web_wallet(request, handler):
+    """
+    Inject authenticated request.customer.id into JSON body and query params
+    so web wallet endpoints never trust client-supplied customer_id.
+    """
+    customer_id = request.customer.id
+    data = {}
+    if request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                data.update(parsed)
+        except Exception:
+            pass
+    for k, v in request.GET.items():
+        data.setdefault(k, v)
+
+    data['customer_id'] = customer_id
+
+    orig_body = getattr(request, '_body', None)
+    orig_get = request.GET
+    try:
+        request._body = json.dumps(data).encode('utf-8')
+        mutable_get = request.GET.copy()
+        mutable_get['customer_id'] = str(customer_id)
+        request.GET = mutable_get
+        return handler(request)
+    finally:
+        if orig_body is not None:
+            request._body = orig_body
+        request.GET = orig_get
+
+
+@csrf_exempt
+@strict_customer_token_required
+def web_wallet_balance(request):
+    """GET / POST /api/web_wallet_balance/ - JWT-authenticated customer wallet balance."""
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Invalid request method.'}), content_type='application/json', status=405)
+    return _delegate_web_wallet(request, customer_wallet_balance)
+
+
+@csrf_exempt
+@strict_customer_token_required
+def web_eligible_inquiries_for_wallet(request):
+    """GET / POST /api/web_eligible_inquiries_for_wallet/ - JWT-authenticated eligible inquiries."""
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Invalid request method.'}), content_type='application/json', status=405)
+    return _delegate_web_wallet(request, eligible_inquiries_for_wallet)
+
+
+@csrf_exempt
+@strict_customer_token_required
+def web_transfer_inquiry_to_wallet(request):
+    """POST /api/web_transfer_inquiry_to_wallet/ - JWT-authenticated inquiry-to-wallet transfer."""
+    if request.method != 'POST':
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'POST method required.'}), content_type='application/json', status=405)
+    return _delegate_web_wallet(request, transfer_inquiry_to_wallet)
+
+
+@csrf_exempt
+@strict_customer_token_required
+def web_wallet_transaction_history(request):
+    """GET / POST /api/web_wallet_transaction_history/ - JWT-authenticated wallet ledger."""
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'Invalid request method.'}), content_type='application/json', status=405)
+    return _delegate_web_wallet(request, wallet_transaction_history)
+
+
+@csrf_exempt
+@strict_customer_token_required
+def web_calculate_wallet_redemption(request):
+    """POST /api/web_calculate_wallet_redemption/ - JWT-authenticated wallet redemption calculator."""
+    if request.method != 'POST':
+        return HttpResponse(JSONRenderer().render({'status': False, 'message': 'POST method required.'}), content_type='application/json', status=405)
+    return _delegate_web_wallet(request, calculate_wallet_redemption)

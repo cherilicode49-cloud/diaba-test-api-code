@@ -39,6 +39,7 @@ TOKEN_REQUIRED_PATHS = {
     '/api/web_logout/',
     '/api/web_product_inquiry_create/',
     '/api/web_customer_inquiry_list/',
+    '/api/web_customer_order_list/',
     '/api/web_container_request_create/',
     '/api/web_customer_container_request_list/',
     '/api/vendor_password_update/',
@@ -72,6 +73,11 @@ TOKEN_REQUIRED_PATHS = {
     '/api/web_initiate_stripe_payment/',
     '/api/web_stripe_payment_status/',
     '/api/web_payment_status/',
+    '/api/web_wallet_balance/',
+    '/api/web_eligible_inquiries_for_wallet/',
+    '/api/web_transfer_inquiry_to_wallet/',
+    '/api/web_wallet_transaction_history/',
+    '/api/web_calculate_wallet_redemption/',
     # Inquiries & Container Requests
     '/api/inquiry_order_create/',
     '/api/all_order_inquiry_list_app/',
@@ -142,6 +148,9 @@ PUBLIC_PATHS = {
     '/api/web_home_banners/',
     '/api/web_new_arrivals/',
     '/api/web_explore_products/',
+    '/api/web_search_suggestions/',
+    '/api/web_search_results/',
+    '/api/web_search_by_image/',
     '/api/promocode_list/',
     '/api/app_setting/',
     '/api/inquiry_setting/',
@@ -1224,6 +1233,8 @@ def build_openapi_spec(base_url=""):
             if method_key == 'get':
                 if path == '/api/web_customer_wishlist/':
                     query_params_list = ['page_number', 'row_data', 'currencyCode', 'countryCallingCode', 'countryName']
+                elif path == '/api/web_cart_list/':
+                    query_params_list = ['currencyCode', 'countryCallingCode', 'countryName', 'promocodes', 'promocode', 'use_wallet']
                 elif path == '/api/all_category_list/':
                     query_params_list = ['page_number', 'row_data', 'search_key', 'status']
                 elif path == '/api/all_subcategory_list/':
@@ -1240,6 +1251,20 @@ def build_openapi_spec(base_url=""):
                     query_params_list = ['type', 'limit', 'category_limit', 'currencyCode', 'countryName', 'countryCallingCode']
                 elif path == '/api/web_home_banners/':
                     query_params_list = ['language', 'banner_type']
+                elif path == '/api/web_product_detail/':
+                    query_params_list = ['id', 'product_id', 'quantity', 'variant_id', 'currencyCode', 'countryName', 'countryCallingCode']
+                elif path == '/api/web_search_suggestions/':
+                    query_params_list = ['search', 'q', 'page_number', 'row_data', 'country_id']
+                elif path == '/api/web_search_results/':
+                    query_params_list = ['type', 'id', 'search', 'q', 'page_number', 'row_data', 'currencyCode', 'countryName', 'countryCallingCode', 'country_id']
+                elif path == '/api/web_customer_order_list/':
+                    query_params_list = ['page_number', 'row_data', 'status']
+                elif path in ['/api/app_home_banners/', '/api/app_home_banners', '/api/app_home_feed/', '/api/app_home_feed']:
+                    query_params_list = ['user_id', 'customer_id', 'currencyCode', 'countryCallingCode', 'countryName', 'country_id', 'ip_address', 'banner_for', 'language']
+                elif path == '/api/web_wallet_balance/':
+                    query_params_list = ['currency']
+                elif path == '/api/web_wallet_transaction_history/':
+                    query_params_list = ['page_number', 'row_data', 'transaction_type']
 
             for qp in query_params_list:
                 p_schema = guess_type_and_schema(qp)
@@ -1303,7 +1328,7 @@ def build_openapi_spec(base_url=""):
                 if path == '/api/web_cart_remove/':
                     all_body = ['cart_id', 'clear_all']
                 if path == '/api/web_cart_list/':
-                    all_body = ['currencyCode', 'countryCallingCode', 'countryName']
+                    all_body = ['currencyCode', 'countryCallingCode', 'countryName', 'promocodes', 'promocode', 'use_wallet']
                 if path == '/api/web_wishlist_toggle/':
                     all_body = ['product_id']
                 if path == '/api/web_customer_wishlist/':
@@ -1334,6 +1359,27 @@ def build_openapi_spec(base_url=""):
                     all_body = ['page_number', 'row_data', 'currencyCode', 'countryName', 'countryCallingCode', 'category_id', 'subcategory_id', 'search']
                 if path == '/api/web_home_banners/':
                     all_body = ['language', 'banner_type']
+                if path == '/api/web_product_detail/':
+                    all_body = ['id', 'product_id', 'quantity', 'variant_id', 'currencyCode', 'countryName', 'countryCallingCode']
+                if path == '/api/web_search_suggestions/':
+                    all_body = ['search', 'q', 'page_number', 'row_data', 'country_id']
+                if path == '/api/web_search_results/':
+                    all_body = ['type', 'id', 'search', 'q', 'page_number', 'row_data', 'currencyCode', 'countryName', 'countryCallingCode', 'country_id']
+                if path == '/api/web_search_by_image/':
+                    all_body = ['currencyCode', 'countryName', 'countryCallingCode', 'country_id', 'page_number', 'row_data']
+                    files = ['image']
+                if path == '/api/web_customer_order_list/':
+                    all_body = ['page_number', 'row_data', 'status']
+                if path in ['/api/app_home_banners/', '/api/app_home_banners', '/api/app_home_feed/', '/api/app_home_feed']:
+                    all_body = ['user_id', 'customer_id', 'currencyCode', 'countryCallingCode', 'countryName', 'country_id', 'ip_address', 'banner_for', 'language']
+                if path == '/api/web_wallet_balance/':
+                    all_body = ['currency']
+                if path == '/api/web_transfer_inquiry_to_wallet/':
+                    all_body = ['inquiry_id', 'inquiry_type']
+                if path == '/api/web_wallet_transaction_history/':
+                    all_body = ['page_number', 'row_data', 'transaction_type']
+                if path == '/api/web_calculate_wallet_redemption/':
+                    all_body = ['order_amount', 'currency']
                 if path == '/api/banner_create_update/':
                     all_body = ['banner_type', 'language', 'banner_for', 'title', 'status']
                     files = ['image']

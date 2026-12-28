@@ -450,7 +450,7 @@ def customer_wishlist_cart_list(request):
     if request.method == 'POST':
         python_data = JSONParser().parse(io.BytesIO(request.body))
 
-        # print("python_data=-=-customer_wishlist_cart_list--->",python_data)
+        print("python_data=-=-customer_wishlist_cart_list--->",python_data)
         customer = python_data.get('customer')
         flag = python_data.get('flag')
         check_customer = models.CustomerDetail.objects.filter(id =customer).count()
@@ -955,6 +955,10 @@ def customer_wishlist_cart_list(request):
                         'amount_to_paid': amount_to_paid,
                         'coupon_verify':False
                     }
+
+                tax_price = round(float(amount_to_paid_with_tax) - float(amount_to_paid), 2) if is_usd_cart else round(float(amount_to_paid_with_tax) - float(amount_to_paid))
+                res['tax_price'] = tax_price
+                res['tax_price_view'] = view_fmt(tax_price)
 
                 # -------------------------------------------------------------
                 # Customer Wallet Balance & Redemption Calculation
