@@ -267,6 +267,42 @@ def guess_type_and_schema(pname):
         return {'type': 'string', 'example': 'Egypt', 'description': 'Search keyword for filtering'}
     if lower.endswith('_id') or lower in ['id', 'user_id', 'product_id', 'order_id', 'category_id', 'subcategory_id', 'vendor_id', 'page_number', 'row_data', 'count', 'quantity', 'total_employee', 'days']:
         return {'type': 'integer', 'example': 1, 'description': f'Identifier or count ({pname})'}
+    if lower in ['sort_by']:
+        return {
+            'type': 'string',
+            'enum': [
+                'price_low_to_high',
+                'price_high_to_low',
+                'newest',
+                'oldest',
+                'best_selling',
+                'top_rated',
+                'most_viewed',
+                'highest_discount',
+                'name_asc',
+                'name_desc',
+                'relevance',
+                'random',
+            ],
+            'example': 'price_low_to_high',
+            'description': (
+                'Sort order. Exact values: price_low_to_high (aliases: price_asc, low_to_high), '
+                'price_high_to_low (aliases: price_desc, high_to_low), newest (alias: latest), '
+                'oldest, best_selling (aliases: popular, popularity), top_rated (alias: rating), '
+                'most_viewed, highest_discount (alias: discount), name_asc (alias: a_to_z), '
+                'name_desc (alias: z_to_a), relevance, random.'
+            ),
+        }
+    if lower in ['min_rating']:
+        return {'type': 'number', 'format': 'float', 'example': 4.0, 'description': 'Minimum average product rating (e.g. 4.0)'}
+    if lower in ['in_stock']:
+        return {'type': 'boolean', 'example': True, 'description': 'Filter only products with available_quantity > 0'}
+    if lower in ['moq', 'max_moq', 'min_moq']:
+        return {'type': 'integer', 'example': 10, 'description': f'Minimum order quantity filter ({pname})'}
+    if lower in ['shipping_via']:
+        return {'type': 'string', 'enum': ['By Air', 'By Ship', 'Both'], 'example': 'By Air', 'description': 'Shipping method filter (By Air, By Ship, Both)'}
+    if lower in ['color', 'material']:
+        return {'type': 'string', 'example': '', 'description': f'Filter by {pname} (comma-separated for multiple)'}
     if lower in ['platform']:
         return {'type': 'string', 'enum': ['android', 'ios'], 'example': 'android', 'description': 'Target mobile platform (android or ios)'}
     if lower in ['promocode_type']:
@@ -1253,6 +1289,15 @@ def build_openapi_spec(base_url=""):
                     query_params_list = ['language', 'banner_type']
                 elif path == '/api/web_product_detail/':
                     query_params_list = ['id', 'product_id', 'quantity', 'variant_id', 'currencyCode', 'countryName', 'countryCallingCode']
+                elif path == '/api/web_product_list/':
+                    query_params_list = [
+                        'page_number', 'row_data', 'search', 'sort_by',
+                        'category_id', 'subcategory_id', 'tag_id', 'country_id',
+                        'vendor_id', 'product_type_id', 'shipping_via', 'has_discount',
+                        'min_price', 'max_price', 'moq', 'min_moq',
+                        'color', 'material', 'in_stock', 'is_inquiry', 'min_rating',
+                        'currencyCode', 'countryName', 'countryCallingCode',
+                    ]
                 elif path == '/api/web_search_suggestions/':
                     query_params_list = ['search', 'q', 'page_number', 'row_data', 'country_id']
                 elif path == '/api/web_search_results/':
@@ -1361,6 +1406,15 @@ def build_openapi_spec(base_url=""):
                     all_body = ['language', 'banner_type']
                 if path == '/api/web_product_detail/':
                     all_body = ['id', 'product_id', 'quantity', 'variant_id', 'currencyCode', 'countryName', 'countryCallingCode']
+                if path == '/api/web_product_list/':
+                    all_body = [
+                        'page_number', 'row_data', 'search', 'sort_by',
+                        'category_id', 'subcategory_id', 'tag_id', 'country_id',
+                        'vendor_id', 'product_type_id', 'shipping_via', 'has_discount',
+                        'min_price', 'max_price', 'moq', 'min_moq',
+                        'color', 'material', 'in_stock', 'is_inquiry', 'min_rating',
+                        'currencyCode', 'countryName', 'countryCallingCode',
+                    ]
                 if path == '/api/web_search_suggestions/':
                     all_body = ['search', 'q', 'page_number', 'row_data', 'country_id']
                 if path == '/api/web_search_results/':

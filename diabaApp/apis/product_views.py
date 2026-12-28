@@ -8,7 +8,7 @@ import io
 import math, random , calendar
 from datetime import datetime, timedelta
 from django.conf import settings
-from django.db.models import Sum, Count, F, Q, ExpressionWrapper,  OuterRef, Subquery
+from django.db.models import Avg, Sum, Count, F, Q, ExpressionWrapper, OuterRef, Subquery
 from django.db.models.functions import Cast, TruncMonth, Coalesce, ExtractMonth, Round, TruncDate
 from django.db.models.fields import FloatField
 from firebase_admin import messaging
@@ -244,6 +244,38 @@ def async_generate_product_image_vectors(product_id, image_indices=None):
 
 
 
+def _resolve_available_country_ids(raw_val):
+    """
+    Parse available_country from string/list/JSON.
+    If value is 'all' (case-insensitive, string or single-element list), return all ProductCountry IDs.
+    Returns None when empty/unset, or a list of integer IDs.
+    """
+    if raw_val in [None, "", "null", "undefined"]:
+        return None
+    if isinstance(raw_val, str):
+        cleaned = raw_val.strip()
+        if not cleaned or cleaned.lower() in ("null", "undefined"):
+            return None
+        if cleaned.lower() == "all":
+            return list(models.ProductCountry.objects.values_list("id", flat=True))
+        try:
+            return [int(x.strip()) for x in cleaned.split(",") if x.strip()]
+        except Exception:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, str) and parsed.strip().lower() == "all":
+                return list(models.ProductCountry.objects.values_list("id", flat=True))
+            if isinstance(parsed, list):
+                if any(str(x).strip().lower() == "all" for x in parsed):
+                    return list(models.ProductCountry.objects.values_list("id", flat=True))
+                return [int(x) for x in parsed if str(x).strip()]
+            return None
+    if isinstance(raw_val, (list, tuple)):
+        if any(str(x).strip().lower() == "all" for x in raw_val):
+            return list(models.ProductCountry.objects.values_list("id", flat=True))
+        return [int(x) for x in raw_val if str(x).strip()]
+    return None
+
+
 @csrf_exempt
 def product_model_variant_create(request):
     python_data = {}
@@ -346,12 +378,11 @@ def product_model_variant_create(request):
     product_code =  category_name+'_'+subcategory_name+ '_'+ product_name_data + '_' + random_number
     # print(product_code, 'product_codeproduct_code')
     
-    if available_country not in [None,"","null"]:
-        try:
-            available_country = [int(x) for x in available_country.split(',')]
-        except Exception as e:
-
-            available_country = json.loads(available_country)
+    try:
+        resolved_countries = _resolve_available_country_ids(available_country)
+        available_country = resolved_countries if resolved_countries is not None else []
+    except Exception:
+        available_country = []
 
     if tag not in [None,"","null"]:
         try:
@@ -760,18 +791,12 @@ def product_model_variant_update(request):
             # NEVER clear them if omitted!
             if 'available_country' in python_data:
                 ac_raw = python_data.get('available_country')
-                if ac_raw not in [None, '', 'null', 'undefined']:
-                    try:
-                        if isinstance(ac_raw, str):
-                            ac_list = [int(x.strip()) for x in ac_raw.split(',') if x.strip()]
-                        else:
-                            ac_list = ac_raw
+                try:
+                    ac_list = _resolve_available_country_ids(ac_raw)
+                    if ac_list is not None:
                         get_product.available_country.set(ac_list)
-                    except Exception:
-                        try:
-                            get_product.available_country.set(json.loads(ac_raw))
-                        except Exception:
-                            pass
+                except Exception:
+                    pass
 
             if 'tag' in python_data:
                 tag_raw = python_data.get('tag')
@@ -8056,11 +8081,74 @@ def web_product_list(request):
         except (ValueError, TypeError):
             pass
 
+    product_type_ids = _parse_int_list(python_data.get('product_type_id') or python_data.get('product_type'))
+    if product_type_ids:
+        qs = qs.filter(product_type_id__in=product_type_ids)
+
+    def _parse_str_list(val):
+        if val in [None, '', 'null']:
+            return []
+        if isinstance(val, list):
+            return [str(x).strip() for x in val if str(x).strip() and str(x).strip().lower() != 'null']
+        return [x.strip() for x in str(val).split(',') if x.strip() and x.strip().lower() != 'null']
+
+    colors = _parse_str_list(python_data.get('color'))
+    if colors:
+        color_q = Q()
+        for c_val in colors:
+            color_q |= Q(color__icontains=c_val)
+        qs = qs.filter(color_q)
+
+    materials = _parse_str_list(python_data.get('material'))
+    if materials:
+        mat_q = Q()
+        for m_val in materials:
+            mat_q |= Q(material__icontains=m_val)
+        qs = qs.filter(mat_q)
+
+    in_stock = python_data.get('in_stock')
+    if str(in_stock).strip().lower() in ['true', '1', 'yes']:
+        qs = qs.filter(available_quantity__regex=r'^\d+$').annotate(
+            _avail_qty_int=Cast('available_quantity', IntegerField())
+        ).filter(_avail_qty_int__gt=0)
+
+    is_inquiry_raw = python_data.get('is_inquiry')
+    if is_inquiry_raw not in [None, '', 'null']:
+        is_inq_str = str(is_inquiry_raw).strip().lower()
+        if is_inq_str in ['true', '1', 'yes']:
+            qs = qs.filter(is_inquiry=True)
+        elif is_inq_str in ['false', '0', 'no']:
+            qs = qs.filter(is_inquiry=False)
+
+    min_rating_raw = python_data.get('min_rating')
+    if min_rating_raw not in [None, '', 'null']:
+        try:
+            min_rating_val = float(min_rating_raw)
+            qs = qs.annotate(_filter_avg_rating=Avg('productreview__rating')).filter(
+                _filter_avg_rating__gte=min_rating_val
+            )
+        except (ValueError, TypeError):
+            pass
+
     search = re.sub(r"\s+", " ", str(python_data.get('search') or '')).strip()
     if search.lower() == 'null':
         search = ''
 
-    sort_by = str(python_data.get('sort_by') or '').strip().lower()
+    SORT_ALIASES = {
+        'price_asc': 'price_low_to_high',
+        'low_to_high': 'price_low_to_high',
+        'price_desc': 'price_high_to_low',
+        'high_to_low': 'price_high_to_low',
+        'latest': 'newest',
+        'popular': 'best_selling',
+        'popularity': 'best_selling',
+        'rating': 'top_rated',
+        'discount': 'highest_discount',
+        'a_to_z': 'name_asc',
+        'z_to_a': 'name_desc',
+    }
+    raw_sort = str(python_data.get('sort_by') or '').strip().lower()
+    sort_by = SORT_ALIASES.get(raw_sort, raw_sort)
     if not sort_by:
         sort_by = 'relevance' if search else 'random'
 
@@ -8084,12 +8172,65 @@ def web_product_list(request):
         ordered_qs = qs.distinct().order_by('-id')
         total_records = ordered_qs.count()
         page_products = ordered_qs[first_row:last_row]
+    elif sort_by == 'oldest':
+        ordered_qs = qs.distinct().order_by('id')
+        total_records = ordered_qs.count()
+        page_products = ordered_qs[first_row:last_row]
     elif sort_by == 'price_low_to_high':
-        ordered_qs = qs.distinct().order_by('price', '-id')
+        ordered_qs = qs.distinct().order_by(F('price').asc(nulls_last=True), '-id')
         total_records = ordered_qs.count()
         page_products = ordered_qs[first_row:last_row]
     elif sort_by == 'price_high_to_low':
-        ordered_qs = qs.distinct().order_by('-price', '-id')
+        ordered_qs = qs.distinct().order_by(F('price').desc(nulls_last=True), '-id')
+        total_records = ordered_qs.count()
+        page_products = ordered_qs[first_row:last_row]
+    elif sort_by == 'best_selling':
+        ordered_qs = (
+            qs.distinct()
+            .annotate(_sold_count=Coalesce(Count('productorderdetail', distinct=True), 0))
+            .order_by('-_sold_count', '-id')
+        )
+        total_records = ordered_qs.count()
+        page_products = ordered_qs[first_row:last_row]
+    elif sort_by == 'top_rated':
+        ordered_qs = (
+            qs.distinct()
+            .annotate(
+                _avg_rating=Coalesce(Avg('productreview__rating'), 0.0, output_field=FloatField()),
+                _rev_count=Count('productreview', distinct=True),
+            )
+            .order_by('-_avg_rating', '-_rev_count', '-id')
+        )
+        total_records = ordered_qs.count()
+        page_products = ordered_qs[first_row:last_row]
+    elif sort_by == 'most_viewed':
+        ordered_qs = (
+            qs.distinct()
+            .annotate(_view_count=Count('recentlyviewproduct', distinct=True))
+            .order_by('-_view_count', '-id')
+        )
+        total_records = ordered_qs.count()
+        page_products = ordered_qs[first_row:last_row]
+    elif sort_by == 'highest_discount':
+        ordered_qs = (
+            qs.distinct()
+            .annotate(
+                _disc_num=Case(
+                    When(discount__regex=r'^\d+(\.\d+)?$', then=Cast('discount', FloatField())),
+                    default=Value(0.0),
+                    output_field=FloatField(),
+                )
+            )
+            .order_by('-_disc_num', '-id')
+        )
+        total_records = ordered_qs.count()
+        page_products = ordered_qs[first_row:last_row]
+    elif sort_by == 'name_asc':
+        ordered_qs = qs.distinct().order_by('product_name', '-id')
+        total_records = ordered_qs.count()
+        page_products = ordered_qs[first_row:last_row]
+    elif sort_by == 'name_desc':
+        ordered_qs = qs.distinct().order_by('-product_name', '-id')
         total_records = ordered_qs.count()
         page_products = ordered_qs[first_row:last_row]
     elif sort_by == 'relevance' and search:
@@ -8146,6 +8287,21 @@ def web_product_list(request):
         'total_records': total_records,
         'current_page': page_number,
         'total_pages': total_pages,
+        'applied_sort': sort_by,
+        'sort_options': [
+            {'value': 'price_low_to_high', 'label': 'Price: Low to High'},
+            {'value': 'price_high_to_low', 'label': 'Price: High to Low'},
+            {'value': 'newest', 'label': 'Newest First'},
+            {'value': 'oldest', 'label': 'Oldest First'},
+            {'value': 'best_selling', 'label': 'Best Selling'},
+            {'value': 'top_rated', 'label': 'Top Rated'},
+            {'value': 'most_viewed', 'label': 'Most Viewed'},
+            {'value': 'highest_discount', 'label': 'Highest Discount'},
+            {'value': 'name_asc', 'label': 'Name: A to Z'},
+            {'value': 'name_desc', 'label': 'Name: Z to A'},
+            {'value': 'relevance', 'label': 'Relevance (Search)'},
+            {'value': 'random', 'label': 'Default / Random'},
+        ],
     }
     if seed is not None:
         res['seed'] = seed
