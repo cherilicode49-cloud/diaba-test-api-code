@@ -36,6 +36,12 @@ TOKEN_REQUIRED_PATHS = {
     '/api/customer_cart_check/',
     # Web Customer Authenticated Endpoints
     '/api/web_profile/',
+    '/api/web_profile_update/',
+    '/api/web_chat_room/',
+    '/api/web_chat_history/',
+    '/api/web_chat_send_message/',
+    '/api/web_chat_delete_message/',
+    '/api/web_chat_unseen_count/',
     '/api/web_logout/',
     '/api/web_product_inquiry_create/',
     '/api/web_customer_inquiry_list/',
@@ -305,6 +311,16 @@ def guess_type_and_schema(pname):
         return {'type': 'string', 'example': '', 'description': f'Filter by {pname} (comma-separated for multiple)'}
     if lower in ['platform']:
         return {'type': 'string', 'enum': ['android', 'ios'], 'example': 'android', 'description': 'Target mobile platform (android or ios)'}
+    if lower in ['category_refcode', 'subcategory_refcode']:
+        return {'type': 'string', 'example': 'A1B2C3D4', 'description': f'Unique alphanumeric reference code ({pname})'}
+    if lower in ['phonenumber', 'phone_number']:
+        return {'type': 'string', 'example': '+221771234567', 'description': 'Contact phone number'}
+    if lower in ['message']:
+        return {'type': 'string', 'example': 'Hello, I have a question about bulk orders.', 'description': 'Contact message'}
+    if lower in ['include_expired']:
+        return {'type': 'boolean', 'example': False, 'description': 'Include expired promocodes if true (default: false)'}
+    if lower in ['include_overall']:
+        return {'type': 'boolean', 'example': False, 'description': 'When filtering by product_id, also include Overall promocodes if true'}
     if lower in ['promocode_type']:
         return {'type': 'string', 'enum': ['Overall', 'Product'], 'example': 'Overall', 'description': 'Promocode type ("Overall" for storewide or "Product" for product-specific)'}
     if lower in ['app_version', 'latest_version', 'min_supported_version']:
@@ -1289,20 +1305,35 @@ def build_openapi_spec(base_url=""):
                     query_params_list = ['language', 'banner_type']
                 elif path == '/api/web_product_detail/':
                     query_params_list = ['id', 'product_id', 'quantity', 'variant_id', 'currencyCode', 'countryName', 'countryCallingCode']
+                elif path in ['/api/products/ref/{product_ref}/', '/api/products/ref/<str:product_ref>/']:
+                    query_params_list = ['quantity', 'variant_id', 'currencyCode', 'countryName', 'countryCallingCode']
                 elif path == '/api/web_product_list/':
                     query_params_list = [
                         'page_number', 'row_data', 'search', 'sort_by',
-                        'category_id', 'subcategory_id', 'tag_id', 'country_id',
+                        'category_id', 'category_refcode', 'subcategory_id', 'subcategory_refcode',
+                        'tag_id', 'country_id',
                         'vendor_id', 'product_type_id', 'shipping_via', 'has_discount',
                         'min_price', 'max_price', 'moq', 'min_moq',
                         'color', 'material', 'in_stock', 'is_inquiry', 'min_rating',
                         'currencyCode', 'countryName', 'countryCallingCode',
                     ]
+                elif path == '/api/web_subcategory_list/':
+                    query_params_list = ['category_refcode', 'category_id', 'search']
+                elif path == '/api/web_promocode_list/':
+                    query_params_list = [
+                        'page_number', 'row_data', 'promocode_type',
+                        'product_id', 'include_overall', 'search', 'include_expired',
+                    ]
+                elif path == '/api/web_contactus_list/':
+                    query_params_list = ['page_number', 'row_data', 'status', 'search']
                 elif path == '/api/web_search_suggestions/':
                     query_params_list = ['search', 'q', 'page_number', 'row_data', 'country_id']
                 elif path == '/api/web_search_results/':
                     query_params_list = ['type', 'id', 'search', 'q', 'page_number', 'row_data', 'currencyCode', 'countryName', 'countryCallingCode', 'country_id']
+                elif path == '/api/web_chat_history/':
+                    query_params_list = ['page_number', 'row_data']
                 elif path == '/api/web_customer_order_list/':
+                    query_params_list = ['page_number', 'row_data', 'status']
                     query_params_list = ['page_number', 'row_data', 'status']
                 elif path in ['/api/app_home_banners/', '/api/app_home_banners', '/api/app_home_feed/', '/api/app_home_feed']:
                     query_params_list = ['user_id', 'customer_id', 'currencyCode', 'countryCallingCode', 'countryName', 'country_id', 'ip_address', 'banner_for', 'language']
@@ -1409,12 +1440,28 @@ def build_openapi_spec(base_url=""):
                 if path == '/api/web_product_list/':
                     all_body = [
                         'page_number', 'row_data', 'search', 'sort_by',
-                        'category_id', 'subcategory_id', 'tag_id', 'country_id',
+                        'category_id', 'category_refcode', 'subcategory_id', 'subcategory_refcode',
+                        'tag_id', 'country_id',
                         'vendor_id', 'product_type_id', 'shipping_via', 'has_discount',
                         'min_price', 'max_price', 'moq', 'min_moq',
                         'color', 'material', 'in_stock', 'is_inquiry', 'min_rating',
                         'currencyCode', 'countryName', 'countryCallingCode',
                     ]
+                if path == '/api/web_subcategory_list/':
+                    all_body = ['category_refcode', 'category_id', 'search']
+                if path == '/api/web_promocode_list/':
+                    all_body = [
+                        'page_number', 'row_data', 'promocode_type',
+                        'product_id', 'include_overall', 'search', 'include_expired',
+                    ]
+                if path == '/api/web_profile_update/':
+                    all_body = ['name', 'email', 'gender', 'countryCode', 'mobileNumber', 'country']
+                if path == '/api/web_contactus_create/':
+                    all_body = ['name', 'phonenumber', 'email', 'message']
+                if path == '/api/web_contactus_list/':
+                    all_body = ['page_number', 'row_data', 'status', 'search']
+                if path == '/api/web_contactus_status_update/':
+                    all_body = ['id', 'status']
                 if path == '/api/web_search_suggestions/':
                     all_body = ['search', 'q', 'page_number', 'row_data', 'country_id']
                 if path == '/api/web_search_results/':
@@ -1422,6 +1469,13 @@ def build_openapi_spec(base_url=""):
                 if path == '/api/web_search_by_image/':
                     all_body = ['currencyCode', 'countryName', 'countryCallingCode', 'country_id', 'page_number', 'row_data']
                     files = ['image']
+                if path == '/api/web_chat_history/':
+                    all_body = ['page_number', 'row_data']
+                if path == '/api/web_chat_send_message/':
+                    all_body = ['message', 'message_french', 'message_type', 'file_type', 'product_id']
+                    files = ['file']
+                if path == '/api/web_chat_delete_message/':
+                    all_body = ['message_id']
                 if path == '/api/web_customer_order_list/':
                     all_body = ['page_number', 'row_data', 'status']
                 if path in ['/api/app_home_banners/', '/api/app_home_banners', '/api/app_home_feed/', '/api/app_home_feed']:

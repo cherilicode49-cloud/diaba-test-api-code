@@ -686,8 +686,6 @@ def web_cart_list(request):
     params['flag'] = 'cart'
     if not params.get('country') and params.get('countryName'):
         params['country'] = params.get('countryName')
-    if not params.get('country'):
-        params['country'] = 'Egypt'
     if not params.get('ip_address'):
         params['ip_address'] = request.META.get('REMOTE_ADDR')
 

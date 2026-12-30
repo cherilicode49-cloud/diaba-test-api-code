@@ -84,3 +84,20 @@ class AppVersionSetting(models.Model):
 
     def __str__(self):
         return f"{self.platform} - {self.latest_version}"
+
+
+class ContactUs(models.Model):
+    name = models.CharField(max_length=255, verbose_name='Name', null=True, blank=True)
+    phonenumber = models.CharField(max_length=50, verbose_name='Phone Number', null=True, blank=True)
+    email = models.EmailField(max_length=255, verbose_name='Email', null=True, blank=True)
+    message = models.TextField(verbose_name='Message', null=True, blank=True)
+    status = models.CharField(max_length=50, default='Pending', verbose_name='Status', null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True, verbose_name='Created At')
+
+    class Meta:
+        verbose_name = 'Contact Us'
+        verbose_name_plural = 'Contact Us'
+        db_table = 'diabaApp_contactus'
+
+    def __str__(self):
+        return f"{self.name or 'Guest'} ({self.email or self.phonenumber or self.id})"

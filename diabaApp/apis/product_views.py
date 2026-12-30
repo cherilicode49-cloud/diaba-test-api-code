@@ -39,6 +39,11 @@ logger = logging.getLogger(__name__)
 from io import BytesIO
 from diabaApp.utils import track_user_activity, get_country_from_ip, resolve_customer_country
 from diabaApp.services.search_service import smart_product_search
+from diabaApp.services.product_ref_service import (
+    generate_product_ref,
+    resolve_product_ref,
+    InvalidProductReference,
+)
 from diabaApp.services.pricing_service import (
     extract_price_tiers_from_formdata,
     get_active_price_tiers,
@@ -1360,6 +1365,7 @@ def web_search_suggestions(request):
             items.append({
                 'type': 'product',
                 'id': p.id,
+                'product_ref': generate_product_ref(p.id),
                 'title': p.product_name,
                 'title_french': p.product_name_french,
                 'image': img_url,
@@ -2549,6 +2555,7 @@ def web_search_suggestions(request):
             items.append({
                 'type': 'product',
                 'id': p.id,
+                'product_ref': generate_product_ref(p.id),
                 'title': p.product_name,
                 'title_french': p.product_name_french,
                 'image': img_url,
@@ -7375,6 +7382,7 @@ def web_search_suggestions(request):
             items.append({
                 'type': 'product',
                 'id': p.id,
+                'product_ref': generate_product_ref(p.id),
                 'title': p.product_name,
                 'title_french': p.product_name_french,
                 'image': img_url,
@@ -8027,6 +8035,44 @@ def web_product_list(request):
     if subcat_ids:
         qs = qs.filter(subcategory_id__in=subcat_ids)
 
+    cat_refcode = str(python_data.get('category_refcode') or '').strip()
+    subcat_refcode = str(python_data.get('subcategory_refcode') or '').strip()
+    ref_cat_obj = None
+    if cat_refcode and cat_refcode.lower() != 'null':
+        if not cat_refcode.isalnum():
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'Invalid category_refcode format'}),
+                content_type='application/json',
+                status=400
+            )
+        ref_cat_obj = models.CategoryDetail.objects.filter(category_refcode__iexact=cat_refcode, status='Active').first()
+        if not ref_cat_obj:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'Category not found'}),
+                content_type='application/json',
+                status=404
+            )
+        qs = qs.filter(category_id=ref_cat_obj.id)
+
+    if subcat_refcode and subcat_refcode.lower() != 'null':
+        if not subcat_refcode.isalnum():
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'Invalid subcategory_refcode format'}),
+                content_type='application/json',
+                status=400
+            )
+        sub_qs = models.SubCategoryDetail.objects.filter(subcategory_refcode__iexact=subcat_refcode, status='Active')
+        if ref_cat_obj is not None:
+            sub_qs = sub_qs.filter(category_id=ref_cat_obj.id)
+        ref_sub_obj = sub_qs.first()
+        if not ref_sub_obj:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'Subcategory not found for the requested category'}),
+                content_type='application/json',
+                status=404
+            )
+        qs = qs.filter(subcategory_id=ref_sub_obj.id)
+
     tag_ids = _parse_int_list(python_data.get('tag_id') or python_data.get('tag'))
     if tag_ids:
         qs = qs.filter(tag__id__in=tag_ids)
@@ -8596,6 +8642,7 @@ def web_search_suggestions(request):
             items.append({
                 'type': 'product',
                 'id': p.id,
+                'product_ref': generate_product_ref(p.id),
                 'title': p.product_name,
                 'title_french': p.product_name_french,
                 'image': img_url,
@@ -9037,6 +9084,66 @@ def web_product_detail(request):
             status=404
         )
 
+    return _build_web_product_detail_response(request, product, python_data, auth_customer)
+
+
+@csrf_exempt
+def web_product_detail_by_ref(request, product_ref):
+    """
+    Website product detail endpoint by signed product reference.
+    Endpoint: GET /api/products/ref/{product_ref}/
+    Validates Django signed reference, enforces active & non-deleted product visibility,
+    and returns the standard web product detail response.
+    """
+    if request.method != "GET":
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405
+        )
+
+    from diabaApp.auth_helper import get_authenticated_customer, get_token_from_request
+    token = get_token_from_request(request)
+    auth_customer = None
+    if token:
+        auth_customer, err = get_authenticated_customer(request, allow_body_fallback=False)
+        if err or not auth_customer:
+            return HttpResponse(
+                JSONRenderer().render({
+                    'status': False,
+                    'message': (err or {}).get('message', 'Authentication failed'),
+                    'code': (err or {}).get('error', 'unauthorized'),
+                }),
+                content_type='application/json',
+                status=401
+            )
+
+    try:
+        product_id = resolve_product_ref(product_ref)
+    except InvalidProductReference:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Invalid or malformed product reference'}),
+            content_type='application/json',
+            status=400
+        )
+
+    product = (
+        models.ProductDetail.objects.filter(id=product_id, status='Active', is_deleted=False)
+        .select_related('subcategory', 'category', 'country_of_origin')
+        .first()
+    )
+    if not product:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Product not found'}),
+            content_type='application/json',
+            status=404
+        )
+
+    python_data = {k: v for k, v in request.GET.items()}
+    return _build_web_product_detail_response(request, product, python_data, auth_customer)
+
+def _build_web_product_detail_response(request, product, python_data, auth_customer):
+    """Build the website product detail JSON response for a resolved ProductDetail."""
     currencyCode = python_data.get('currencyCode') or python_data.get('currency')
     countryCallingCode = python_data.get('countryCallingCode')
     country_param = python_data.get('countryName')
@@ -9338,6 +9445,7 @@ def web_product_detail(request):
         },
     }
 
+    data['product_ref'] = generate_product_ref(product.id)
     data['is_inquiry'] = is_inquiry_product
     data['can_add_to_cart'] = not is_inquiry_product
     data['selected_pricing'] = selected_pricing
@@ -9829,6 +9937,7 @@ def web_search_suggestions(request):
             items.append({
                 'type': 'product',
                 'id': p.id,
+                'product_ref': generate_product_ref(p.id),
                 'title': p.product_name,
                 'title_french': p.product_name_french,
                 'image': img_url,
@@ -10342,6 +10451,7 @@ def web_search_suggestions(request):
             items.append({
                 'type': 'product',
                 'id': p.id,
+                'product_ref': generate_product_ref(p.id),
                 'title': p.product_name,
                 'title_french': p.product_name_french,
                 'image': img_url,

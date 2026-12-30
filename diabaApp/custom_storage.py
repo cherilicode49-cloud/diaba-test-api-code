@@ -1,3 +1,4 @@
+from botocore.exceptions import ClientError
 from storages.backends.s3boto3 import S3Boto3Storage
 
 
@@ -9,6 +10,16 @@ class CustomS3Boto3Storage(S3Boto3Storage):
     - If it is an external URL, returns the raw URL directly without prefixing S3 bucket domain.
     - If it is a normal uploaded file (e.g. image/product/image/...), delegates to standard S3Boto3Storage.url().
     """
+
+    def exists(self, name):
+        try:
+            return super().exists(name)
+        except ClientError as exc:
+            code = str(exc.response.get("Error", {}).get("Code", ""))
+            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if status in (403, 404) or code in ("403", "404", "Forbidden", "NoSuchKey"):
+                return False
+            raise
 
     def url(self, name, parameters=None, expire=None, http_method=None):
         if not name:

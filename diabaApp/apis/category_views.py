@@ -692,7 +692,7 @@ def web_subcategory_list(request):
     """
     Website endpoint: list Active subcategories for a given category.
     Endpoint: /api/web_subcategory_list/
-    Supports GET and POST; requires `category_id` (or `category`).
+    Supports GET and POST; accepts `category_refcode` or `category_id` (or `category`).
     """
     if request.method not in ["GET", "POST"]:
         return HttpResponse(
@@ -702,22 +702,44 @@ def web_subcategory_list(request):
         )
 
     data = _parse_web_request_data(request)
+    category_refcode = str(data.get('category_refcode') or '').strip()
     category_id = data.get('category_id') or data.get('category')
-    if category_id in [None, '', 'null']:
-        return HttpResponse(
-            JSONRenderer().render({'status': False, 'message': 'category_id is required'}),
-            content_type='application/json',
-            status=400
-        )
 
-    try:
-        category_id = int(category_id)
-    except (ValueError, TypeError):
-        return HttpResponse(
-            JSONRenderer().render({'status': False, 'message': 'category_id must be a valid integer'}),
-            content_type='application/json',
-            status=400
-        )
+    category_obj = None
+    if category_refcode and category_refcode.lower() != 'null':
+        if not category_refcode.isalnum():
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'Invalid category_refcode format'}),
+                content_type='application/json',
+                status=400
+            )
+        category_obj = models.CategoryDetail.objects.filter(
+            category_refcode__iexact=category_refcode,
+            status='Active'
+        ).first()
+        if not category_obj:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'Category not found'}),
+                content_type='application/json',
+                status=404
+            )
+        category_id = category_obj.id
+    else:
+        if category_id in [None, '', 'null']:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'category_refcode or category_id is required'}),
+                content_type='application/json',
+                status=400
+            )
+        try:
+            category_id = int(category_id)
+        except (ValueError, TypeError):
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'category_id must be a valid integer'}),
+                content_type='application/json',
+                status=400
+            )
+        category_obj = models.CategoryDetail.objects.filter(id=category_id).first()
 
     search = str(data.get('search') or '').strip()
     qs = models.SubCategoryDetail.objects.filter(
@@ -733,6 +755,147 @@ def web_subcategory_list(request):
         'status': True,
         'message': 'Subcategory list retrieved successfully',
         'category_id': category_id,
+        'category_refcode': category_obj.category_refcode if category_obj else None,
         'data': serializer
     }
     return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
+
+
+def _validate_refcode_param(code, label="reference code"):
+    val = str(code or '').strip()
+    if not val or not val.isalnum():
+        return None, HttpResponse(
+            JSONRenderer().render({'status': False, 'message': f'Invalid or malformed {label}'}),
+            content_type='application/json',
+            status=400
+        )
+    return val, None
+
+
+@csrf_exempt
+def web_category_detail_by_refcode(request, category_refcode):
+    """
+    Retrieve active Category details and its active subcategories by `category_refcode`.
+    Endpoint: GET /api/categories/ref/{category_refcode}/
+    """
+    if request.method != "GET":
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405
+        )
+
+    code, err_resp = _validate_refcode_param(category_refcode, "category_refcode")
+    if err_resp:
+        return err_resp
+
+    cat = models.CategoryDetail.objects.filter(category_refcode__iexact=code, status='Active').first()
+    if not cat:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Category not found'}),
+            content_type='application/json',
+            status=404
+        )
+
+    sub_qs = models.SubCategoryDetail.objects.filter(
+        category_id=cat.id,
+        status='Active'
+    ).select_related('category').order_by('id')
+
+    res = {
+        'status': True,
+        'message': 'Category details retrieved successfully',
+        'data': CategoryDetailSerializer(cat).data,
+        'subcategories': SubCategoryDetailSerializer(sub_qs, many=True).data,
+    }
+    return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
+
+
+def _build_subcategory_detail_response(sub_obj, cat_obj=None):
+    parent_cat = cat_obj or sub_obj.category
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Subcategory details retrieved successfully',
+            'data': SubCategoryDetailSerializer(sub_obj).data,
+            'category': CategoryDetailSerializer(parent_cat).data if parent_cat else None,
+        }),
+        content_type='application/json',
+        status=200
+    )
+
+
+@csrf_exempt
+def web_subcategory_detail_by_refcode(request, category_refcode, subcategory_refcode):
+    """
+    Retrieve active Subcategory details by `category_refcode` and `subcategory_refcode`,
+    validating that the subcategory belongs to the requested category.
+    Endpoint: GET /api/categories/ref/{category_refcode}/{subcategory_refcode}/
+    """
+    if request.method != "GET":
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405
+        )
+
+    cat_code, err_cat = _validate_refcode_param(category_refcode, "category_refcode")
+    if err_cat:
+        return err_cat
+    sub_code, err_sub = _validate_refcode_param(subcategory_refcode, "subcategory_refcode")
+    if err_sub:
+        return err_sub
+
+    cat = models.CategoryDetail.objects.filter(category_refcode__iexact=cat_code, status='Active').first()
+    if not cat:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Category not found'}),
+            content_type='application/json',
+            status=404
+        )
+
+    sub = models.SubCategoryDetail.objects.filter(
+        subcategory_refcode__iexact=sub_code,
+        category_id=cat.id,
+        status='Active'
+    ).select_related('category').first()
+    if not sub:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Subcategory not found for this category'}),
+            content_type='application/json',
+            status=404
+        )
+
+    return _build_subcategory_detail_response(sub, cat_obj=cat)
+
+
+@csrf_exempt
+def web_subcategory_only_by_refcode(request, subcategory_refcode):
+    """
+    Retrieve active Subcategory details by `subcategory_refcode`.
+    Endpoint: GET /api/subcategories/ref/{subcategory_refcode}/
+    """
+    if request.method != "GET":
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405
+        )
+
+    sub_code, err_sub = _validate_refcode_param(subcategory_refcode, "subcategory_refcode")
+    if err_sub:
+        return err_sub
+
+    sub = models.SubCategoryDetail.objects.filter(
+        subcategory_refcode__iexact=sub_code,
+        status='Active',
+        category__status='Active'
+    ).select_related('category').first()
+    if not sub:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Subcategory not found'}),
+            content_type='application/json',
+            status=404
+        )
+
+    return _build_subcategory_detail_response(sub)
