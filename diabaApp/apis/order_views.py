@@ -1614,6 +1614,89 @@ def customer_order_list(request):
             'total_pages': 1,
         }
         return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
+
+
+from diabaApp.auth_helper import strict_customer_token_required
+
+
+@csrf_exempt
+@strict_customer_token_required
+def web_customer_order_list(request):
+    """
+    GET / POST /api/web_customer_order_list/
+    JWT-authenticated web endpoint returning the logged-in customer's orders
+    with pagination (`page_number`, `row_data`) and optional `status` filter.
+    """
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    params = {}
+    if request.method == 'POST' and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                params.update(parsed)
+        except Exception:
+            pass
+        for k, v in request.POST.items():
+            params.setdefault(k, v)
+    for k, v in request.GET.items():
+        params.setdefault(k, v)
+
+    params['customer'] = request.customer.id
+
+    orig_method = request.method
+    orig_body = getattr(request, '_body', None)
+    try:
+        request.method = 'POST'
+        request._body = json.dumps(params).encode('utf-8')
+        resp = customer_order_list(request)
+    finally:
+        request.method = orig_method
+        if orig_body is not None:
+            request._body = orig_body
+
+    try:
+        if resp.status_code == 200 and resp.content:
+            payload = json.loads(resp.content.decode('utf-8'))
+            if isinstance(payload, dict):
+                payload.setdefault('status', True)
+                orders_list = payload.get('data') if isinstance(payload.get('data'), list) else []
+                track_order_ids = [
+                    o.get('id') for o in orders_list
+                    if isinstance(o, dict) and o.get('id') and o.get('is_order_track')
+                ]
+                if track_order_ids:
+                    all_tracks = models.OrderTracking.objects.filter(
+                        order_id__in=track_order_ids
+                    ).order_by('id')
+                    serialized_tracks = OrderTrackingSerializer(all_tracks, many=True).data
+                    tracks_by_order = {}
+                    tracks_by_variant = {}
+                    for tr_obj, tr_data in zip(all_tracks, serialized_tracks):
+                        tracks_by_order.setdefault(tr_obj.order_id, []).append(tr_data)
+                        if tr_obj.variant_id:
+                            tracks_by_variant.setdefault(tr_obj.variant_id, []).append(tr_data)
+
+                    for o in orders_list:
+                        if isinstance(o, dict) and o.get('is_order_track'):
+                            o['track_data'] = tracks_by_order.get(o.get('id'), [])
+                            for p in o.get('product') or []:
+                                if isinstance(p, dict):
+                                    p['order_tracking_data'] = tracks_by_variant.get(p.get('id'), [])
+
+                return HttpResponse(
+                    JSONRenderer().render(payload),
+                    content_type='application/json',
+                    status=200,
+                )
+    except Exception:
+        pass
+    return resp
                 
 
 

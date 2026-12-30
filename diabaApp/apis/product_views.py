@@ -8,7 +8,7 @@ import io
 import math, random , calendar
 from datetime import datetime, timedelta
 from django.conf import settings
-from django.db.models import Sum, Count, F, Q, ExpressionWrapper,  OuterRef, Subquery
+from django.db.models import Avg, Sum, Count, F, Q, ExpressionWrapper, OuterRef, Subquery
 from django.db.models.functions import Cast, TruncMonth, Coalesce, ExtractMonth, Round, TruncDate
 from django.db.models.fields import FloatField
 from firebase_admin import messaging
@@ -39,6 +39,11 @@ logger = logging.getLogger(__name__)
 from io import BytesIO
 from diabaApp.utils import track_user_activity, get_country_from_ip, resolve_customer_country
 from diabaApp.services.search_service import smart_product_search
+from diabaApp.services.product_ref_service import (
+    generate_product_ref,
+    resolve_product_ref,
+    InvalidProductReference,
+)
 from diabaApp.services.pricing_service import (
     extract_price_tiers_from_formdata,
     get_active_price_tiers,
@@ -244,6 +249,38 @@ def async_generate_product_image_vectors(product_id, image_indices=None):
 
 
 
+def _resolve_available_country_ids(raw_val):
+    """
+    Parse available_country from string/list/JSON.
+    If value is 'all' (case-insensitive, string or single-element list), return all ProductCountry IDs.
+    Returns None when empty/unset, or a list of integer IDs.
+    """
+    if raw_val in [None, "", "null", "undefined"]:
+        return None
+    if isinstance(raw_val, str):
+        cleaned = raw_val.strip()
+        if not cleaned or cleaned.lower() in ("null", "undefined"):
+            return None
+        if cleaned.lower() == "all":
+            return list(models.ProductCountry.objects.values_list("id", flat=True))
+        try:
+            return [int(x.strip()) for x in cleaned.split(",") if x.strip()]
+        except Exception:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, str) and parsed.strip().lower() == "all":
+                return list(models.ProductCountry.objects.values_list("id", flat=True))
+            if isinstance(parsed, list):
+                if any(str(x).strip().lower() == "all" for x in parsed):
+                    return list(models.ProductCountry.objects.values_list("id", flat=True))
+                return [int(x) for x in parsed if str(x).strip()]
+            return None
+    if isinstance(raw_val, (list, tuple)):
+        if any(str(x).strip().lower() == "all" for x in raw_val):
+            return list(models.ProductCountry.objects.values_list("id", flat=True))
+        return [int(x) for x in raw_val if str(x).strip()]
+    return None
+
+
 @csrf_exempt
 def product_model_variant_create(request):
     python_data = {}
@@ -346,12 +383,11 @@ def product_model_variant_create(request):
     product_code =  category_name+'_'+subcategory_name+ '_'+ product_name_data + '_' + random_number
     # print(product_code, 'product_codeproduct_code')
     
-    if available_country not in [None,"","null"]:
-        try:
-            available_country = [int(x) for x in available_country.split(',')]
-        except Exception as e:
-
-            available_country = json.loads(available_country)
+    try:
+        resolved_countries = _resolve_available_country_ids(available_country)
+        available_country = resolved_countries if resolved_countries is not None else []
+    except Exception:
+        available_country = []
 
     if tag not in [None,"","null"]:
         try:
@@ -760,18 +796,12 @@ def product_model_variant_update(request):
             # NEVER clear them if omitted!
             if 'available_country' in python_data:
                 ac_raw = python_data.get('available_country')
-                if ac_raw not in [None, '', 'null', 'undefined']:
-                    try:
-                        if isinstance(ac_raw, str):
-                            ac_list = [int(x.strip()) for x in ac_raw.split(',') if x.strip()]
-                        else:
-                            ac_list = ac_raw
+                try:
+                    ac_list = _resolve_available_country_ids(ac_raw)
+                    if ac_list is not None:
                         get_product.available_country.set(ac_list)
-                    except Exception:
-                        try:
-                            get_product.available_country.set(json.loads(ac_raw))
-                        except Exception:
-                            pass
+                except Exception:
+                    pass
 
             if 'tag' in python_data:
                 tag_raw = python_data.get('tag')
@@ -1200,6 +1230,520 @@ def product_price_tier_delete(request):
         content_type='application/json',
         status=200,
     )
+
+
+def _get_web_search_context(request, data):
+    currency_code = data.get('currencyCode') or data.get('currency')
+    country_calling_code = data.get('countryCallingCode')
+    country_name_param = data.get('countryName')
+    forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR', '')
+    ip_address = (
+        data.get('ip_address')
+        or (forwarded_for.split(',')[0].strip() if forwarded_for else None)
+        or request.META.get('HTTP_X_REAL_IP')
+        or request.META.get('REMOTE_ADDR')
+    )
+    user_id = data.get('user_id') or data.get('customer') or data.get('customer_id')
+    if not user_id:
+        try:
+            from diabaApp.auth_helper import get_authenticated_customer
+            auth_cust, _ = get_authenticated_customer(request, allow_body_fallback=False)
+            if auth_cust:
+                user_id = auth_cust.id
+        except Exception:
+            pass
+
+    country_name = resolve_customer_country(
+        currency_code=currency_code,
+        country_calling_code=country_calling_code,
+        user_id=user_id,
+        country=country_name_param,
+        ip_address=ip_address,
+        default_country='Egypt',
+    )
+    return country_name, user_id, ip_address
+
+
+@csrf_exempt
+def web_search_suggestions(request):
+    """
+    GET / POST /api/web_search_suggestions/
+    Two-tier web search autocomplete with unaccented & spelling-mistake matching:
+      1. Priority 1: Matching product names (ProductDetail).
+      2. Priority 2 (fallback if no product matches): Matching categories & subcategories.
+    Paginated with `page_number` and `row_data`.
+    """
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    data = _parse_json_or_params(request)
+    raw_search = (
+        data.get('search')
+        or data.get('q')
+        or data.get('search_key')
+        or data.get('keyword')
+        or ''
+    )
+    search_str = re.sub(r'\s+', ' ', str(raw_search)).strip()
+    if search_str.lower() in ('null', 'none'):
+        search_str = ''
+
+    try:
+        page_number = max(int(data.get('page_number') or data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = min(max(int(data.get('row_data') or data.get('row_size') or 10), 1), 50)
+    except (ValueError, TypeError):
+        row_size = 10
+
+    if not search_str:
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Empty search query',
+                'match_type': 'none',
+                'data': [],
+                'total_records': 0,
+                'current_page': page_number,
+                'total_pages': 1,
+            }),
+            content_type='application/json',
+            status=200,
+        )
+
+    country_id = data.get('country_id')
+    if country_id in [None, '', 'null', 'None']:
+        country_id = None
+
+    base_qs = (
+        models.ProductDetail.objects.filter(
+            status='Active',
+            is_deleted=False,
+            product_verification='Approved',
+        )
+        .exclude(category__category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort'])
+    )
+    if country_id is not None:
+        base_qs = base_qs.filter(available_country=country_id)
+
+    # Priority 1: Product name search (unaccent + fuzzy/trigram)
+    matched_ids = smart_product_search(
+        search_str,
+        base_queryset=base_qs,
+        enable_ai=False,
+        return_ids=True,
+    )
+
+    first_row = (page_number - 1) * row_size
+    last_row = page_number * row_size
+
+    if matched_ids:
+        total_records = len(matched_ids)
+        total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+        page_ids = matched_ids[first_row:last_row]
+        prod_map = {
+            p.id: p
+            for p in models.ProductDetail.objects.filter(id__in=page_ids).only(
+                'id', 'product_name', 'product_name_french', 'product_image_1'
+            )
+        }
+        items = []
+        for pid in page_ids:
+            p = prod_map.get(pid)
+            if not p:
+                continue
+            img_url = None
+            try:
+                img_url = p.product_image_1.url if p.product_image_1 else None
+            except Exception:
+                img_url = None
+            items.append({
+                'type': 'product',
+                'id': p.id,
+                'product_ref': generate_product_ref(p.id),
+                'title': p.product_name,
+                'title_french': p.product_name_french,
+                'image': img_url,
+            })
+
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Product suggestions retrieved successfully',
+                'match_type': 'product',
+                'data': items,
+                'total_records': total_records,
+                'current_page': page_number,
+                'total_pages': total_pages,
+            }),
+            content_type='application/json',
+            status=200,
+        )
+
+    # Priority 2: Fallback to Category & Subcategory (unaccent + spelling mistake)
+    norm_query = _normalize_unaccent(search_str)
+    scored_cats = []
+
+    for cat in models.CategoryDetail.objects.filter(status='Active').exclude(
+        category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort']
+    ):
+        score = max(
+            _fuzzy_tag_score(norm_query, cat.category),
+            _fuzzy_tag_score(norm_query, cat.category_french),
+        )
+        if score > 0.0:
+            img_url = None
+            try:
+                img_url = cat.image.url if cat.image else None
+            except Exception:
+                img_url = None
+            scored_cats.append((score, 1, cat.id, {
+                'type': 'category',
+                'id': cat.id,
+                'title': cat.category,
+                'title_french': cat.category_french,
+                'image': img_url,
+            }))
+
+    for sub in models.SubCategoryDetail.objects.filter(status='Active').select_related('category'):
+        if sub.category and sub.category.category in ['Univers Intime et Confort', 'Intimate Universe and Comfort']:
+            continue
+        score = max(
+            _fuzzy_tag_score(norm_query, sub.subcategory),
+            _fuzzy_tag_score(norm_query, sub.subcategory_french),
+        )
+        if score > 0.0:
+            img_url = None
+            try:
+                img_url = sub.image.url if sub.image else None
+            except Exception:
+                img_url = None
+            scored_cats.append((score, 0, sub.id, {
+                'type': 'subcategory',
+                'id': sub.id,
+                'title': sub.subcategory,
+                'title_french': sub.subcategory_french,
+                'category_id': sub.category_id,
+                'image': img_url,
+            }))
+
+    scored_cats.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    total_records = len(scored_cats)
+    total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+    page_items = [entry[3] for entry in scored_cats[first_row:last_row]]
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Category and subcategory suggestions retrieved successfully',
+            'match_type': 'category_subcategory' if total_records > 0 else 'none',
+            'data': page_items,
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def web_search_results(request):
+    """
+    GET / POST /api/web_search_results/
+    Paginated product results when user clicks a suggestion (type='product'|'category'|'subcategory', id)
+    or submits a free-text search query (`search` / `q`).
+    """
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    data = _parse_json_or_params(request)
+    country_name, user_id, ip_address = _get_web_search_context(request, data)
+
+    try:
+        page_number = max(int(data.get('page_number') or data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = min(max(int(data.get('row_data') or data.get('row_size') or 20), 1), 50)
+    except (ValueError, TypeError):
+        row_size = 20
+
+    first_row = (page_number - 1) * row_size
+    last_row = page_number * row_size
+
+    item_type = str(data.get('type') or '').strip().lower()
+    item_id = data.get('id')
+    if item_id in [None, '', 'null', 'None']:
+        item_id = None
+    country_id = data.get('country_id')
+    if country_id in [None, '', 'null', 'None']:
+        country_id = None
+
+    raw_search = (
+        data.get('search')
+        or data.get('q')
+        or data.get('search_key')
+        or data.get('keyword')
+        or ''
+    )
+    search_str = re.sub(r'\s+', ' ', str(raw_search)).strip()
+    if search_str.lower() in ('null', 'none'):
+        search_str = ''
+
+    base_qs = (
+        models.ProductDetail.objects.filter(
+            status='Active',
+            is_deleted=False,
+            product_verification='Approved',
+        )
+        .exclude(category__category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort'])
+        .select_related('category', 'subcategory', 'country_of_origin')
+    )
+    if country_id is not None:
+        base_qs = base_qs.filter(available_country=country_id)
+
+    page_products = []
+    total_records = 0
+
+    if item_type == 'product' and item_id is not None:
+        clicked_prod = base_qs.filter(id=item_id).first()
+        if clicked_prod:
+            result_qs = _expand_product_with_related(base_qs, clicked_prod)
+            total_records = result_qs.count()
+            page_products = list(result_qs[first_row:last_row])
+    elif item_type == 'category' and item_id is not None:
+        result_qs = base_qs.filter(category_id=item_id).order_by('-id')
+        total_records = result_qs.count()
+        page_products = list(result_qs[first_row:last_row])
+    elif item_type == 'subcategory' and item_id is not None:
+        result_qs = base_qs.filter(subcategory_id=item_id).order_by('-id')
+        total_records = result_qs.count()
+        page_products = list(result_qs[first_row:last_row])
+    elif search_str:
+        matched_ids = smart_product_search(
+            search_str,
+            base_queryset=base_qs,
+            return_ids=True,
+        )
+        if not matched_ids:
+            norm_query = _normalize_unaccent(search_str)
+            cat_ids = [
+                c.id for c in models.CategoryDetail.objects.filter(status='Active')
+                if max(_fuzzy_tag_score(norm_query, c.category), _fuzzy_tag_score(norm_query, c.category_french)) > 0.0
+            ]
+            sub_ids = [
+                s.id for s in models.SubCategoryDetail.objects.filter(status='Active')
+                if max(_fuzzy_tag_score(norm_query, s.subcategory), _fuzzy_tag_score(norm_query, s.subcategory_french)) > 0.0
+            ]
+            if cat_ids or sub_ids:
+                fallback_qs = base_qs.filter(Q(category_id__in=cat_ids) | Q(subcategory_id__in=sub_ids)).order_by('-id')
+                matched_ids = list(fallback_qs.values_list('id', flat=True))
+
+        total_records = len(matched_ids)
+        page_ids = matched_ids[first_row:last_row]
+        if page_ids:
+            prod_map = {p.id: p for p in base_qs.filter(id__in=page_ids)}
+            page_products = [prod_map[pid] for pid in page_ids if pid in prod_map]
+    else:
+        result_qs = base_qs.order_by('-id')
+        total_records = result_qs.count()
+        page_products = list(result_qs[first_row:last_row])
+
+    if search_str or item_id is not None:
+        track_user_activity(
+            action_type='SEARCH',
+            customer_id=user_id,
+            search_keyword=search_str or f"{item_type}:{item_id}",
+            country=country_name,
+            device_type='web',
+            ip_address=ip_address,
+            metadata={'type': item_type or 'text', 'id': item_id, 'results_count': total_records},
+        )
+
+    total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+    serialized = WebProductDataSerializer(page_products, many=True, context={'country': country_name}).data
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Search results retrieved successfully',
+            'data': serialized,
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def web_search_by_image(request):
+    """
+    POST /api/web_search_by_image/
+    Website visual product search using CLIP + FAISS.
+    Accepts multipart/form-data with `image` file and optional
+    `currencyCode`, `countryName`, `countryCallingCode`, `country_id`, `page_number`, `row_data`.
+    """
+    if request.method != 'POST':
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'POST method required'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    data = {}
+    for k, v in request.POST.items():
+        data[k] = v
+    for k, v in request.GET.items():
+        data.setdefault(k, v)
+
+    image_file = request.FILES.get('image')
+    if not image_file:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'image file is required'}),
+            content_type='application/json',
+            status=400,
+        )
+
+    country_name, user_id, ip_address = _get_web_search_context(request, data)
+
+    try:
+        page_number = max(int(data.get('page_number') or data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = min(max(int(data.get('row_data') or data.get('row_size') or 20), 1), 50)
+    except (ValueError, TypeError):
+        row_size = 20
+
+    country_id = data.get('country_id')
+    if country_id in [None, '', 'null', 'None']:
+        country_id = None
+
+    try:
+        query_vector = extract_features_from_file(image_file)
+        if query_vector is None or query_vector.size == 0:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'Failed to extract image features'}),
+                content_type='application/json',
+                status=400,
+            )
+
+        query_vector = np.asarray(query_vector, dtype='float32').reshape(1, -1)
+        norm = np.linalg.norm(query_vector, axis=1, keepdims=True)
+        if norm[0][0] > 0:
+            query_vector = query_vector / norm
+
+        index, ids = get_faiss_index()
+        if index is None or ids is None:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'FAISS index unavailable'}),
+                content_type='application/json',
+                status=500,
+            )
+
+        results = search_similar_products(query_vector=query_vector, index=index, ids=ids, top_k=50)
+        final_results = rank_products(results) if results else []
+
+        base_qs = (
+            models.ProductDetail.objects.filter(
+                status='Active',
+                is_deleted=False,
+                product_verification='Approved',
+            )
+            .exclude(category__category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort'])
+            .select_related('category', 'subcategory', 'country_of_origin')
+        )
+        if country_id is not None:
+            base_qs = base_qs.filter(available_country=country_id)
+
+        similarity_map = {}
+        ordered_ids = []
+        dominant_subcategory = ''
+        is_fallback = False
+
+        if final_results:
+            for item in final_results:
+                pid = item.get('id')
+                if pid and pid not in similarity_map:
+                    similarity_map[pid] = item.get('similarity')
+                    ordered_ids.append(pid)
+
+            valid_ids = set(base_qs.filter(id__in=ordered_ids).values_list('id', flat=True))
+            ordered_ids = [pid for pid in ordered_ids if pid in valid_ids]
+
+            subcategories = [p.get('subcategory') for p in final_results if p.get('subcategory')]
+            if subcategories:
+                dominant_subcategory = Counter(subcategories).most_common(1)[0][0]
+
+        if not ordered_ids:
+            is_fallback = True
+            ordered_ids = list(base_qs.order_by('-id').values_list('id', flat=True)[:20])
+
+        total_records = len(ordered_ids)
+        total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+        first_row = (page_number - 1) * row_size
+        last_row = page_number * row_size
+        page_ids = ordered_ids[first_row:last_row]
+
+        prod_map = {p.id: p for p in base_qs.filter(id__in=page_ids)} if page_ids else {}
+        page_products = [prod_map[pid] for pid in page_ids if pid in prod_map]
+
+        serialized = WebProductDataSerializer(page_products, many=True, context={'country': country_name}).data
+        for item_dict in serialized:
+            pid = item_dict.get('id')
+            if pid in similarity_map:
+                item_dict['similarity'] = round(float(similarity_map[pid]), 4)
+
+        top_sim = max(similarity_map.values()) if similarity_map else 0.0
+        track_user_activity(
+            action_type='SEARCH',
+            customer_id=user_id,
+            search_keyword=dominant_subcategory or 'image_search',
+            country=country_name,
+            device_type='web',
+            ip_address=ip_address,
+            metadata={
+                'search_type': 'image',
+                'predicted_subcategory': dominant_subcategory,
+                'top_similarity': round(float(top_sim), 4),
+                'results_count': total_records,
+                'is_fallback': is_fallback,
+            },
+        )
+
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Image search results retrieved successfully',
+                'predicted_subcategory': dominant_subcategory,
+                'is_fallback': is_fallback,
+                'data': serialized,
+                'total_records': total_records,
+                'current_page': page_number,
+                'total_pages': total_pages,
+            }),
+            content_type='application/json',
+            status=200,
+        )
+    except Exception as exc:
+        logger.exception("web_search_by_image error: %s", exc)
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': str(exc)}),
+            content_type='application/json',
+            status=500,
+        )
 
 
 @csrf_exempt
@@ -1876,6 +2420,520 @@ def product_price_tier_delete(request):
         content_type='application/json',
         status=200,
     )
+
+
+def _get_web_search_context(request, data):
+    currency_code = data.get('currencyCode') or data.get('currency')
+    country_calling_code = data.get('countryCallingCode')
+    country_name_param = data.get('countryName')
+    forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR', '')
+    ip_address = (
+        data.get('ip_address')
+        or (forwarded_for.split(',')[0].strip() if forwarded_for else None)
+        or request.META.get('HTTP_X_REAL_IP')
+        or request.META.get('REMOTE_ADDR')
+    )
+    user_id = data.get('user_id') or data.get('customer') or data.get('customer_id')
+    if not user_id:
+        try:
+            from diabaApp.auth_helper import get_authenticated_customer
+            auth_cust, _ = get_authenticated_customer(request, allow_body_fallback=False)
+            if auth_cust:
+                user_id = auth_cust.id
+        except Exception:
+            pass
+
+    country_name = resolve_customer_country(
+        currency_code=currency_code,
+        country_calling_code=country_calling_code,
+        user_id=user_id,
+        country=country_name_param,
+        ip_address=ip_address,
+        default_country='Egypt',
+    )
+    return country_name, user_id, ip_address
+
+
+@csrf_exempt
+def web_search_suggestions(request):
+    """
+    GET / POST /api/web_search_suggestions/
+    Two-tier web search autocomplete with unaccented & spelling-mistake matching:
+      1. Priority 1: Matching product names (ProductDetail).
+      2. Priority 2 (fallback if no product matches): Matching categories & subcategories.
+    Paginated with `page_number` and `row_data`.
+    """
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    data = _parse_json_or_params(request)
+    raw_search = (
+        data.get('search')
+        or data.get('q')
+        or data.get('search_key')
+        or data.get('keyword')
+        or ''
+    )
+    search_str = re.sub(r'\s+', ' ', str(raw_search)).strip()
+    if search_str.lower() in ('null', 'none'):
+        search_str = ''
+
+    try:
+        page_number = max(int(data.get('page_number') or data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = min(max(int(data.get('row_data') or data.get('row_size') or 10), 1), 50)
+    except (ValueError, TypeError):
+        row_size = 10
+
+    if not search_str:
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Empty search query',
+                'match_type': 'none',
+                'data': [],
+                'total_records': 0,
+                'current_page': page_number,
+                'total_pages': 1,
+            }),
+            content_type='application/json',
+            status=200,
+        )
+
+    country_id = data.get('country_id')
+    if country_id in [None, '', 'null', 'None']:
+        country_id = None
+
+    base_qs = (
+        models.ProductDetail.objects.filter(
+            status='Active',
+            is_deleted=False,
+            product_verification='Approved',
+        )
+        .exclude(category__category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort'])
+    )
+    if country_id is not None:
+        base_qs = base_qs.filter(available_country=country_id)
+
+    # Priority 1: Product name search (unaccent + fuzzy/trigram)
+    matched_ids = smart_product_search(
+        search_str,
+        base_queryset=base_qs,
+        enable_ai=False,
+        return_ids=True,
+    )
+
+    first_row = (page_number - 1) * row_size
+    last_row = page_number * row_size
+
+    if matched_ids:
+        total_records = len(matched_ids)
+        total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+        page_ids = matched_ids[first_row:last_row]
+        prod_map = {
+            p.id: p
+            for p in models.ProductDetail.objects.filter(id__in=page_ids).only(
+                'id', 'product_name', 'product_name_french', 'product_image_1'
+            )
+        }
+        items = []
+        for pid in page_ids:
+            p = prod_map.get(pid)
+            if not p:
+                continue
+            img_url = None
+            try:
+                img_url = p.product_image_1.url if p.product_image_1 else None
+            except Exception:
+                img_url = None
+            items.append({
+                'type': 'product',
+                'id': p.id,
+                'product_ref': generate_product_ref(p.id),
+                'title': p.product_name,
+                'title_french': p.product_name_french,
+                'image': img_url,
+            })
+
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Product suggestions retrieved successfully',
+                'match_type': 'product',
+                'data': items,
+                'total_records': total_records,
+                'current_page': page_number,
+                'total_pages': total_pages,
+            }),
+            content_type='application/json',
+            status=200,
+        )
+
+    # Priority 2: Fallback to Category & Subcategory (unaccent + spelling mistake)
+    norm_query = _normalize_unaccent(search_str)
+    scored_cats = []
+
+    for cat in models.CategoryDetail.objects.filter(status='Active').exclude(
+        category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort']
+    ):
+        score = max(
+            _fuzzy_tag_score(norm_query, cat.category),
+            _fuzzy_tag_score(norm_query, cat.category_french),
+        )
+        if score > 0.0:
+            img_url = None
+            try:
+                img_url = cat.image.url if cat.image else None
+            except Exception:
+                img_url = None
+            scored_cats.append((score, 1, cat.id, {
+                'type': 'category',
+                'id': cat.id,
+                'title': cat.category,
+                'title_french': cat.category_french,
+                'image': img_url,
+            }))
+
+    for sub in models.SubCategoryDetail.objects.filter(status='Active').select_related('category'):
+        if sub.category and sub.category.category in ['Univers Intime et Confort', 'Intimate Universe and Comfort']:
+            continue
+        score = max(
+            _fuzzy_tag_score(norm_query, sub.subcategory),
+            _fuzzy_tag_score(norm_query, sub.subcategory_french),
+        )
+        if score > 0.0:
+            img_url = None
+            try:
+                img_url = sub.image.url if sub.image else None
+            except Exception:
+                img_url = None
+            scored_cats.append((score, 0, sub.id, {
+                'type': 'subcategory',
+                'id': sub.id,
+                'title': sub.subcategory,
+                'title_french': sub.subcategory_french,
+                'category_id': sub.category_id,
+                'image': img_url,
+            }))
+
+    scored_cats.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    total_records = len(scored_cats)
+    total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+    page_items = [entry[3] for entry in scored_cats[first_row:last_row]]
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Category and subcategory suggestions retrieved successfully',
+            'match_type': 'category_subcategory' if total_records > 0 else 'none',
+            'data': page_items,
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def web_search_results(request):
+    """
+    GET / POST /api/web_search_results/
+    Paginated product results when user clicks a suggestion (type='product'|'category'|'subcategory', id)
+    or submits a free-text search query (`search` / `q`).
+    """
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    data = _parse_json_or_params(request)
+    country_name, user_id, ip_address = _get_web_search_context(request, data)
+
+    try:
+        page_number = max(int(data.get('page_number') or data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = min(max(int(data.get('row_data') or data.get('row_size') or 20), 1), 50)
+    except (ValueError, TypeError):
+        row_size = 20
+
+    first_row = (page_number - 1) * row_size
+    last_row = page_number * row_size
+
+    item_type = str(data.get('type') or '').strip().lower()
+    item_id = data.get('id')
+    if item_id in [None, '', 'null', 'None']:
+        item_id = None
+    country_id = data.get('country_id')
+    if country_id in [None, '', 'null', 'None']:
+        country_id = None
+
+    raw_search = (
+        data.get('search')
+        or data.get('q')
+        or data.get('search_key')
+        or data.get('keyword')
+        or ''
+    )
+    search_str = re.sub(r'\s+', ' ', str(raw_search)).strip()
+    if search_str.lower() in ('null', 'none'):
+        search_str = ''
+
+    base_qs = (
+        models.ProductDetail.objects.filter(
+            status='Active',
+            is_deleted=False,
+            product_verification='Approved',
+        )
+        .exclude(category__category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort'])
+        .select_related('category', 'subcategory', 'country_of_origin')
+    )
+    if country_id is not None:
+        base_qs = base_qs.filter(available_country=country_id)
+
+    page_products = []
+    total_records = 0
+
+    if item_type == 'product' and item_id is not None:
+        clicked_prod = base_qs.filter(id=item_id).first()
+        if clicked_prod:
+            result_qs = _expand_product_with_related(base_qs, clicked_prod)
+            total_records = result_qs.count()
+            page_products = list(result_qs[first_row:last_row])
+    elif item_type == 'category' and item_id is not None:
+        result_qs = base_qs.filter(category_id=item_id).order_by('-id')
+        total_records = result_qs.count()
+        page_products = list(result_qs[first_row:last_row])
+    elif item_type == 'subcategory' and item_id is not None:
+        result_qs = base_qs.filter(subcategory_id=item_id).order_by('-id')
+        total_records = result_qs.count()
+        page_products = list(result_qs[first_row:last_row])
+    elif search_str:
+        matched_ids = smart_product_search(
+            search_str,
+            base_queryset=base_qs,
+            return_ids=True,
+        )
+        if not matched_ids:
+            norm_query = _normalize_unaccent(search_str)
+            cat_ids = [
+                c.id for c in models.CategoryDetail.objects.filter(status='Active')
+                if max(_fuzzy_tag_score(norm_query, c.category), _fuzzy_tag_score(norm_query, c.category_french)) > 0.0
+            ]
+            sub_ids = [
+                s.id for s in models.SubCategoryDetail.objects.filter(status='Active')
+                if max(_fuzzy_tag_score(norm_query, s.subcategory), _fuzzy_tag_score(norm_query, s.subcategory_french)) > 0.0
+            ]
+            if cat_ids or sub_ids:
+                fallback_qs = base_qs.filter(Q(category_id__in=cat_ids) | Q(subcategory_id__in=sub_ids)).order_by('-id')
+                matched_ids = list(fallback_qs.values_list('id', flat=True))
+
+        total_records = len(matched_ids)
+        page_ids = matched_ids[first_row:last_row]
+        if page_ids:
+            prod_map = {p.id: p for p in base_qs.filter(id__in=page_ids)}
+            page_products = [prod_map[pid] for pid in page_ids if pid in prod_map]
+    else:
+        result_qs = base_qs.order_by('-id')
+        total_records = result_qs.count()
+        page_products = list(result_qs[first_row:last_row])
+
+    if search_str or item_id is not None:
+        track_user_activity(
+            action_type='SEARCH',
+            customer_id=user_id,
+            search_keyword=search_str or f"{item_type}:{item_id}",
+            country=country_name,
+            device_type='web',
+            ip_address=ip_address,
+            metadata={'type': item_type or 'text', 'id': item_id, 'results_count': total_records},
+        )
+
+    total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+    serialized = WebProductDataSerializer(page_products, many=True, context={'country': country_name}).data
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Search results retrieved successfully',
+            'data': serialized,
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def web_search_by_image(request):
+    """
+    POST /api/web_search_by_image/
+    Website visual product search using CLIP + FAISS.
+    Accepts multipart/form-data with `image` file and optional
+    `currencyCode`, `countryName`, `countryCallingCode`, `country_id`, `page_number`, `row_data`.
+    """
+    if request.method != 'POST':
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'POST method required'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    data = {}
+    for k, v in request.POST.items():
+        data[k] = v
+    for k, v in request.GET.items():
+        data.setdefault(k, v)
+
+    image_file = request.FILES.get('image')
+    if not image_file:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'image file is required'}),
+            content_type='application/json',
+            status=400,
+        )
+
+    country_name, user_id, ip_address = _get_web_search_context(request, data)
+
+    try:
+        page_number = max(int(data.get('page_number') or data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = min(max(int(data.get('row_data') or data.get('row_size') or 20), 1), 50)
+    except (ValueError, TypeError):
+        row_size = 20
+
+    country_id = data.get('country_id')
+    if country_id in [None, '', 'null', 'None']:
+        country_id = None
+
+    try:
+        query_vector = extract_features_from_file(image_file)
+        if query_vector is None or query_vector.size == 0:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'Failed to extract image features'}),
+                content_type='application/json',
+                status=400,
+            )
+
+        query_vector = np.asarray(query_vector, dtype='float32').reshape(1, -1)
+        norm = np.linalg.norm(query_vector, axis=1, keepdims=True)
+        if norm[0][0] > 0:
+            query_vector = query_vector / norm
+
+        index, ids = get_faiss_index()
+        if index is None or ids is None:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'FAISS index unavailable'}),
+                content_type='application/json',
+                status=500,
+            )
+
+        results = search_similar_products(query_vector=query_vector, index=index, ids=ids, top_k=50)
+        final_results = rank_products(results) if results else []
+
+        base_qs = (
+            models.ProductDetail.objects.filter(
+                status='Active',
+                is_deleted=False,
+                product_verification='Approved',
+            )
+            .exclude(category__category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort'])
+            .select_related('category', 'subcategory', 'country_of_origin')
+        )
+        if country_id is not None:
+            base_qs = base_qs.filter(available_country=country_id)
+
+        similarity_map = {}
+        ordered_ids = []
+        dominant_subcategory = ''
+        is_fallback = False
+
+        if final_results:
+            for item in final_results:
+                pid = item.get('id')
+                if pid and pid not in similarity_map:
+                    similarity_map[pid] = item.get('similarity')
+                    ordered_ids.append(pid)
+
+            valid_ids = set(base_qs.filter(id__in=ordered_ids).values_list('id', flat=True))
+            ordered_ids = [pid for pid in ordered_ids if pid in valid_ids]
+
+            subcategories = [p.get('subcategory') for p in final_results if p.get('subcategory')]
+            if subcategories:
+                dominant_subcategory = Counter(subcategories).most_common(1)[0][0]
+
+        if not ordered_ids:
+            is_fallback = True
+            ordered_ids = list(base_qs.order_by('-id').values_list('id', flat=True)[:20])
+
+        total_records = len(ordered_ids)
+        total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+        first_row = (page_number - 1) * row_size
+        last_row = page_number * row_size
+        page_ids = ordered_ids[first_row:last_row]
+
+        prod_map = {p.id: p for p in base_qs.filter(id__in=page_ids)} if page_ids else {}
+        page_products = [prod_map[pid] for pid in page_ids if pid in prod_map]
+
+        serialized = WebProductDataSerializer(page_products, many=True, context={'country': country_name}).data
+        for item_dict in serialized:
+            pid = item_dict.get('id')
+            if pid in similarity_map:
+                item_dict['similarity'] = round(float(similarity_map[pid]), 4)
+
+        top_sim = max(similarity_map.values()) if similarity_map else 0.0
+        track_user_activity(
+            action_type='SEARCH',
+            customer_id=user_id,
+            search_keyword=dominant_subcategory or 'image_search',
+            country=country_name,
+            device_type='web',
+            ip_address=ip_address,
+            metadata={
+                'search_type': 'image',
+                'predicted_subcategory': dominant_subcategory,
+                'top_similarity': round(float(top_sim), 4),
+                'results_count': total_records,
+                'is_fallback': is_fallback,
+            },
+        )
+
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Image search results retrieved successfully',
+                'predicted_subcategory': dominant_subcategory,
+                'is_fallback': is_fallback,
+                'data': serialized,
+                'total_records': total_records,
+                'current_page': page_number,
+                'total_pages': total_pages,
+            }),
+            content_type='application/json',
+            status=200,
+        )
+    except Exception as exc:
+        logger.exception("web_search_by_image error: %s", exc)
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': str(exc)}),
+            content_type='application/json',
+            status=500,
+        )
 
 
 @csrf_exempt
@@ -6191,6 +7249,519 @@ def product_price_tier_delete(request):
     )
 
 
+def _get_web_search_context(request, data):
+    currency_code = data.get('currencyCode') or data.get('currency')
+    country_calling_code = data.get('countryCallingCode')
+    country_name_param = data.get('countryName')
+    forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR', '')
+    ip_address = (
+        data.get('ip_address')
+        or (forwarded_for.split(',')[0].strip() if forwarded_for else None)
+        or request.META.get('HTTP_X_REAL_IP')
+        or request.META.get('REMOTE_ADDR')
+    )
+    user_id = data.get('user_id') or data.get('customer') or data.get('customer_id')
+    if not user_id:
+        try:
+            from diabaApp.auth_helper import get_authenticated_customer
+            auth_cust, _ = get_authenticated_customer(request, allow_body_fallback=False)
+            if auth_cust:
+                user_id = auth_cust.id
+        except Exception:
+            pass
+
+    country_name = resolve_customer_country(
+        currency_code=currency_code,
+        country_calling_code=country_calling_code,
+        user_id=user_id,
+        country=country_name_param,
+        ip_address=ip_address,
+        default_country='Egypt',
+    )
+    return country_name, user_id, ip_address
+
+
+@csrf_exempt
+def web_search_suggestions(request):
+    """
+    GET / POST /api/web_search_suggestions/
+    Two-tier web search autocomplete with unaccented & spelling-mistake matching:
+      1. Priority 1: Matching product names (ProductDetail).
+      2. Priority 2 (fallback if no product matches): Matching categories & subcategories.
+    Paginated with `page_number` and `row_data`.
+    """
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    data = _parse_json_or_params(request)
+    raw_search = (
+        data.get('search')
+        or data.get('q')
+        or data.get('search_key')
+        or data.get('keyword')
+        or ''
+    )
+    search_str = re.sub(r'\s+', ' ', str(raw_search)).strip()
+    if search_str.lower() in ('null', 'none'):
+        search_str = ''
+
+    try:
+        page_number = max(int(data.get('page_number') or data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = min(max(int(data.get('row_data') or data.get('row_size') or 10), 1), 50)
+    except (ValueError, TypeError):
+        row_size = 10
+
+    if not search_str:
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Empty search query',
+                'match_type': 'none',
+                'data': [],
+                'total_records': 0,
+                'current_page': page_number,
+                'total_pages': 1,
+            }),
+            content_type='application/json',
+            status=200,
+        )
+
+    country_id = data.get('country_id')
+    if country_id in [None, '', 'null', 'None']:
+        country_id = None
+
+    base_qs = (
+        models.ProductDetail.objects.filter(
+            status='Active',
+            is_deleted=False,
+            product_verification='Approved',
+        )
+        .exclude(category__category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort'])
+    )
+    if country_id is not None:
+        base_qs = base_qs.filter(available_country=country_id)
+
+    # Priority 1: Product name search (unaccent + fuzzy/trigram)
+    matched_ids = smart_product_search(
+        search_str,
+        base_queryset=base_qs,
+        enable_ai=False,
+        return_ids=True,
+    )
+
+    first_row = (page_number - 1) * row_size
+    last_row = page_number * row_size
+
+    if matched_ids:
+        total_records = len(matched_ids)
+        total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+        page_ids = matched_ids[first_row:last_row]
+        prod_map = {
+            p.id: p
+            for p in models.ProductDetail.objects.filter(id__in=page_ids).only(
+                'id', 'product_name', 'product_name_french', 'product_image_1'
+            )
+        }
+        items = []
+        for pid in page_ids:
+            p = prod_map.get(pid)
+            if not p:
+                continue
+            img_url = None
+            try:
+                img_url = p.product_image_1.url if p.product_image_1 else None
+            except Exception:
+                img_url = None
+            items.append({
+                'type': 'product',
+                'id': p.id,
+                'product_ref': generate_product_ref(p.id),
+                'title': p.product_name,
+                'title_french': p.product_name_french,
+                'image': img_url,
+            })
+
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Product suggestions retrieved successfully',
+                'match_type': 'product',
+                'data': items,
+                'total_records': total_records,
+                'current_page': page_number,
+                'total_pages': total_pages,
+            }),
+            content_type='application/json',
+            status=200,
+        )
+
+    # Priority 2: Fallback to Category & Subcategory (unaccent + spelling mistake)
+    norm_query = _normalize_unaccent(search_str)
+    scored_cats = []
+
+    for cat in models.CategoryDetail.objects.filter(status='Active').exclude(
+        category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort']
+    ):
+        score = max(
+            _fuzzy_tag_score(norm_query, cat.category),
+            _fuzzy_tag_score(norm_query, cat.category_french),
+        )
+        if score > 0.0:
+            img_url = None
+            try:
+                img_url = cat.image.url if cat.image else None
+            except Exception:
+                img_url = None
+            scored_cats.append((score, 1, cat.id, {
+                'type': 'category',
+                'id': cat.id,
+                'title': cat.category,
+                'title_french': cat.category_french,
+                'image': img_url,
+            }))
+
+    for sub in models.SubCategoryDetail.objects.filter(status='Active').select_related('category'):
+        if sub.category and sub.category.category in ['Univers Intime et Confort', 'Intimate Universe and Comfort']:
+            continue
+        score = max(
+            _fuzzy_tag_score(norm_query, sub.subcategory),
+            _fuzzy_tag_score(norm_query, sub.subcategory_french),
+        )
+        if score > 0.0:
+            img_url = None
+            try:
+                img_url = sub.image.url if sub.image else None
+            except Exception:
+                img_url = None
+            scored_cats.append((score, 0, sub.id, {
+                'type': 'subcategory',
+                'id': sub.id,
+                'title': sub.subcategory,
+                'title_french': sub.subcategory_french,
+                'category_id': sub.category_id,
+                'image': img_url,
+            }))
+
+    scored_cats.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    total_records = len(scored_cats)
+    total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+    page_items = [entry[3] for entry in scored_cats[first_row:last_row]]
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Category and subcategory suggestions retrieved successfully',
+            'match_type': 'category_subcategory' if total_records > 0 else 'none',
+            'data': page_items,
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def web_search_results(request):
+    """
+    GET / POST /api/web_search_results/
+    Paginated product results when user clicks a suggestion (type='product'|'category'|'subcategory', id)
+    or submits a free-text search query (`search` / `q`).
+    """
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    data = _parse_json_or_params(request)
+    country_name, user_id, ip_address = _get_web_search_context(request, data)
+
+    try:
+        page_number = max(int(data.get('page_number') or data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = min(max(int(data.get('row_data') or data.get('row_size') or 20), 1), 50)
+    except (ValueError, TypeError):
+        row_size = 20
+
+    first_row = (page_number - 1) * row_size
+    last_row = page_number * row_size
+
+    item_type = str(data.get('type') or '').strip().lower()
+    item_id = data.get('id')
+    if item_id in [None, '', 'null', 'None']:
+        item_id = None
+    country_id = data.get('country_id')
+    if country_id in [None, '', 'null', 'None']:
+        country_id = None
+
+    raw_search = (
+        data.get('search')
+        or data.get('q')
+        or data.get('search_key')
+        or data.get('keyword')
+        or ''
+    )
+    search_str = re.sub(r'\s+', ' ', str(raw_search)).strip()
+    if search_str.lower() in ('null', 'none'):
+        search_str = ''
+
+    base_qs = (
+        models.ProductDetail.objects.filter(
+            status='Active',
+            is_deleted=False,
+            product_verification='Approved',
+        )
+        .exclude(category__category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort'])
+        .select_related('category', 'subcategory', 'country_of_origin')
+    )
+    if country_id is not None:
+        base_qs = base_qs.filter(available_country=country_id)
+
+    page_products = []
+    total_records = 0
+
+    if item_type == 'product' and item_id is not None:
+        clicked_prod = base_qs.filter(id=item_id).first()
+        if clicked_prod:
+            result_qs = _expand_product_with_related(base_qs, clicked_prod)
+            total_records = result_qs.count()
+            page_products = list(result_qs[first_row:last_row])
+    elif item_type == 'category' and item_id is not None:
+        result_qs = base_qs.filter(category_id=item_id).order_by('-id')
+        total_records = result_qs.count()
+        page_products = list(result_qs[first_row:last_row])
+    elif item_type == 'subcategory' and item_id is not None:
+        result_qs = base_qs.filter(subcategory_id=item_id).order_by('-id')
+        total_records = result_qs.count()
+        page_products = list(result_qs[first_row:last_row])
+    elif search_str:
+        matched_ids = smart_product_search(
+            search_str,
+            base_queryset=base_qs,
+            return_ids=True,
+        )
+        if not matched_ids:
+            norm_query = _normalize_unaccent(search_str)
+            cat_ids = [
+                c.id for c in models.CategoryDetail.objects.filter(status='Active')
+                if max(_fuzzy_tag_score(norm_query, c.category), _fuzzy_tag_score(norm_query, c.category_french)) > 0.0
+            ]
+            sub_ids = [
+                s.id for s in models.SubCategoryDetail.objects.filter(status='Active')
+                if max(_fuzzy_tag_score(norm_query, s.subcategory), _fuzzy_tag_score(norm_query, s.subcategory_french)) > 0.0
+            ]
+            if cat_ids or sub_ids:
+                fallback_qs = base_qs.filter(Q(category_id__in=cat_ids) | Q(subcategory_id__in=sub_ids)).order_by('-id')
+                matched_ids = list(fallback_qs.values_list('id', flat=True))
+
+        total_records = len(matched_ids)
+        page_ids = matched_ids[first_row:last_row]
+        if page_ids:
+            prod_map = {p.id: p for p in base_qs.filter(id__in=page_ids)}
+            page_products = [prod_map[pid] for pid in page_ids if pid in prod_map]
+    else:
+        result_qs = base_qs.order_by('-id')
+        total_records = result_qs.count()
+        page_products = list(result_qs[first_row:last_row])
+
+    if search_str or item_id is not None:
+        track_user_activity(
+            action_type='SEARCH',
+            customer_id=user_id,
+            search_keyword=search_str or f"{item_type}:{item_id}",
+            country=country_name,
+            device_type='web',
+            ip_address=ip_address,
+            metadata={'type': item_type or 'text', 'id': item_id, 'results_count': total_records},
+        )
+
+    total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+    serialized = WebProductDataSerializer(page_products, many=True, context={'country': country_name}).data
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Search results retrieved successfully',
+            'data': serialized,
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def web_search_by_image(request):
+    """
+    POST /api/web_search_by_image/
+    Website visual product search using CLIP + FAISS.
+    Accepts multipart/form-data with `image` file and optional
+    `currencyCode`, `countryName`, `countryCallingCode`, `country_id`, `page_number`, `row_data`.
+    """
+    if request.method != 'POST':
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'POST method required'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    data = {}
+    for k, v in request.POST.items():
+        data[k] = v
+    for k, v in request.GET.items():
+        data.setdefault(k, v)
+
+    image_file = request.FILES.get('image')
+    if not image_file:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'image file is required'}),
+            content_type='application/json',
+            status=400,
+        )
+
+    country_name, user_id, ip_address = _get_web_search_context(request, data)
+
+    try:
+        page_number = max(int(data.get('page_number') or data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = min(max(int(data.get('row_data') or data.get('row_size') or 20), 1), 50)
+    except (ValueError, TypeError):
+        row_size = 20
+
+    country_id = data.get('country_id')
+    if country_id in [None, '', 'null', 'None']:
+        country_id = None
+
+    try:
+        query_vector = extract_features_from_file(image_file)
+        if query_vector is None or query_vector.size == 0:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'Failed to extract image features'}),
+                content_type='application/json',
+                status=400,
+            )
+
+        query_vector = np.asarray(query_vector, dtype='float32').reshape(1, -1)
+        norm = np.linalg.norm(query_vector, axis=1, keepdims=True)
+        if norm[0][0] > 0:
+            query_vector = query_vector / norm
+
+        index, ids = get_faiss_index()
+        if index is None or ids is None:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'FAISS index unavailable'}),
+                content_type='application/json',
+                status=500,
+            )
+
+        results = search_similar_products(query_vector=query_vector, index=index, ids=ids, top_k=50)
+        final_results = rank_products(results) if results else []
+
+        base_qs = (
+            models.ProductDetail.objects.filter(
+                status='Active',
+                is_deleted=False,
+                product_verification='Approved',
+            )
+            .exclude(category__category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort'])
+            .select_related('category', 'subcategory', 'country_of_origin')
+        )
+        if country_id is not None:
+            base_qs = base_qs.filter(available_country=country_id)
+
+        similarity_map = {}
+        ordered_ids = []
+        dominant_subcategory = ''
+        is_fallback = False
+
+        if final_results:
+            for item in final_results:
+                pid = item.get('id')
+                if pid and pid not in similarity_map:
+                    similarity_map[pid] = item.get('similarity')
+                    ordered_ids.append(pid)
+
+            valid_ids = set(base_qs.filter(id__in=ordered_ids).values_list('id', flat=True))
+            ordered_ids = [pid for pid in ordered_ids if pid in valid_ids]
+
+            subcategories = [p.get('subcategory') for p in final_results if p.get('subcategory')]
+            if subcategories:
+                dominant_subcategory = Counter(subcategories).most_common(1)[0][0]
+
+        if not ordered_ids:
+            is_fallback = True
+            ordered_ids = list(base_qs.order_by('-id').values_list('id', flat=True)[:20])
+
+        total_records = len(ordered_ids)
+        total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+        first_row = (page_number - 1) * row_size
+        last_row = page_number * row_size
+        page_ids = ordered_ids[first_row:last_row]
+
+        prod_map = {p.id: p for p in base_qs.filter(id__in=page_ids)} if page_ids else {}
+        page_products = [prod_map[pid] for pid in page_ids if pid in prod_map]
+
+        serialized = WebProductDataSerializer(page_products, many=True, context={'country': country_name}).data
+        for item_dict in serialized:
+            pid = item_dict.get('id')
+            if pid in similarity_map:
+                item_dict['similarity'] = round(float(similarity_map[pid]), 4)
+
+        top_sim = max(similarity_map.values()) if similarity_map else 0.0
+        track_user_activity(
+            action_type='SEARCH',
+            customer_id=user_id,
+            search_keyword=dominant_subcategory or 'image_search',
+            country=country_name,
+            device_type='web',
+            ip_address=ip_address,
+            metadata={
+                'search_type': 'image',
+                'predicted_subcategory': dominant_subcategory,
+                'top_similarity': round(float(top_sim), 4),
+                'results_count': total_records,
+                'is_fallback': is_fallback,
+            },
+        )
+
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Image search results retrieved successfully',
+                'predicted_subcategory': dominant_subcategory,
+                'is_fallback': is_fallback,
+                'data': serialized,
+                'total_records': total_records,
+                'current_page': page_number,
+                'total_pages': total_pages,
+            }),
+            content_type='application/json',
+            status=200,
+        )
+    except Exception as exc:
+        logger.exception("web_search_by_image error: %s", exc)
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': str(exc)}),
+            content_type='application/json',
+            status=500,
+        )
+
 
 @csrf_exempt
 def get_product_data_update(request):
@@ -6464,6 +8035,44 @@ def web_product_list(request):
     if subcat_ids:
         qs = qs.filter(subcategory_id__in=subcat_ids)
 
+    cat_refcode = str(python_data.get('category_refcode') or '').strip()
+    subcat_refcode = str(python_data.get('subcategory_refcode') or '').strip()
+    ref_cat_obj = None
+    if cat_refcode and cat_refcode.lower() != 'null':
+        if not cat_refcode.isalnum():
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'Invalid category_refcode format'}),
+                content_type='application/json',
+                status=400
+            )
+        ref_cat_obj = models.CategoryDetail.objects.filter(category_refcode__iexact=cat_refcode, status='Active').first()
+        if not ref_cat_obj:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'Category not found'}),
+                content_type='application/json',
+                status=404
+            )
+        qs = qs.filter(category_id=ref_cat_obj.id)
+
+    if subcat_refcode and subcat_refcode.lower() != 'null':
+        if not subcat_refcode.isalnum():
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'Invalid subcategory_refcode format'}),
+                content_type='application/json',
+                status=400
+            )
+        sub_qs = models.SubCategoryDetail.objects.filter(subcategory_refcode__iexact=subcat_refcode, status='Active')
+        if ref_cat_obj is not None:
+            sub_qs = sub_qs.filter(category_id=ref_cat_obj.id)
+        ref_sub_obj = sub_qs.first()
+        if not ref_sub_obj:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'Subcategory not found for the requested category'}),
+                content_type='application/json',
+                status=404
+            )
+        qs = qs.filter(subcategory_id=ref_sub_obj.id)
+
     tag_ids = _parse_int_list(python_data.get('tag_id') or python_data.get('tag'))
     if tag_ids:
         qs = qs.filter(tag__id__in=tag_ids)
@@ -6518,11 +8127,74 @@ def web_product_list(request):
         except (ValueError, TypeError):
             pass
 
+    product_type_ids = _parse_int_list(python_data.get('product_type_id') or python_data.get('product_type'))
+    if product_type_ids:
+        qs = qs.filter(product_type_id__in=product_type_ids)
+
+    def _parse_str_list(val):
+        if val in [None, '', 'null']:
+            return []
+        if isinstance(val, list):
+            return [str(x).strip() for x in val if str(x).strip() and str(x).strip().lower() != 'null']
+        return [x.strip() for x in str(val).split(',') if x.strip() and x.strip().lower() != 'null']
+
+    colors = _parse_str_list(python_data.get('color'))
+    if colors:
+        color_q = Q()
+        for c_val in colors:
+            color_q |= Q(color__icontains=c_val)
+        qs = qs.filter(color_q)
+
+    materials = _parse_str_list(python_data.get('material'))
+    if materials:
+        mat_q = Q()
+        for m_val in materials:
+            mat_q |= Q(material__icontains=m_val)
+        qs = qs.filter(mat_q)
+
+    in_stock = python_data.get('in_stock')
+    if str(in_stock).strip().lower() in ['true', '1', 'yes']:
+        qs = qs.filter(available_quantity__regex=r'^\d+$').annotate(
+            _avail_qty_int=Cast('available_quantity', IntegerField())
+        ).filter(_avail_qty_int__gt=0)
+
+    is_inquiry_raw = python_data.get('is_inquiry')
+    if is_inquiry_raw not in [None, '', 'null']:
+        is_inq_str = str(is_inquiry_raw).strip().lower()
+        if is_inq_str in ['true', '1', 'yes']:
+            qs = qs.filter(is_inquiry=True)
+        elif is_inq_str in ['false', '0', 'no']:
+            qs = qs.filter(is_inquiry=False)
+
+    min_rating_raw = python_data.get('min_rating')
+    if min_rating_raw not in [None, '', 'null']:
+        try:
+            min_rating_val = float(min_rating_raw)
+            qs = qs.annotate(_filter_avg_rating=Avg('productreview__rating')).filter(
+                _filter_avg_rating__gte=min_rating_val
+            )
+        except (ValueError, TypeError):
+            pass
+
     search = re.sub(r"\s+", " ", str(python_data.get('search') or '')).strip()
     if search.lower() == 'null':
         search = ''
 
-    sort_by = str(python_data.get('sort_by') or '').strip().lower()
+    SORT_ALIASES = {
+        'price_asc': 'price_low_to_high',
+        'low_to_high': 'price_low_to_high',
+        'price_desc': 'price_high_to_low',
+        'high_to_low': 'price_high_to_low',
+        'latest': 'newest',
+        'popular': 'best_selling',
+        'popularity': 'best_selling',
+        'rating': 'top_rated',
+        'discount': 'highest_discount',
+        'a_to_z': 'name_asc',
+        'z_to_a': 'name_desc',
+    }
+    raw_sort = str(python_data.get('sort_by') or '').strip().lower()
+    sort_by = SORT_ALIASES.get(raw_sort, raw_sort)
     if not sort_by:
         sort_by = 'relevance' if search else 'random'
 
@@ -6546,12 +8218,65 @@ def web_product_list(request):
         ordered_qs = qs.distinct().order_by('-id')
         total_records = ordered_qs.count()
         page_products = ordered_qs[first_row:last_row]
+    elif sort_by == 'oldest':
+        ordered_qs = qs.distinct().order_by('id')
+        total_records = ordered_qs.count()
+        page_products = ordered_qs[first_row:last_row]
     elif sort_by == 'price_low_to_high':
-        ordered_qs = qs.distinct().order_by('price', '-id')
+        ordered_qs = qs.distinct().order_by(F('price').asc(nulls_last=True), '-id')
         total_records = ordered_qs.count()
         page_products = ordered_qs[first_row:last_row]
     elif sort_by == 'price_high_to_low':
-        ordered_qs = qs.distinct().order_by('-price', '-id')
+        ordered_qs = qs.distinct().order_by(F('price').desc(nulls_last=True), '-id')
+        total_records = ordered_qs.count()
+        page_products = ordered_qs[first_row:last_row]
+    elif sort_by == 'best_selling':
+        ordered_qs = (
+            qs.distinct()
+            .annotate(_sold_count=Coalesce(Count('productorderdetail', distinct=True), 0))
+            .order_by('-_sold_count', '-id')
+        )
+        total_records = ordered_qs.count()
+        page_products = ordered_qs[first_row:last_row]
+    elif sort_by == 'top_rated':
+        ordered_qs = (
+            qs.distinct()
+            .annotate(
+                _avg_rating=Coalesce(Avg('productreview__rating'), 0.0, output_field=FloatField()),
+                _rev_count=Count('productreview', distinct=True),
+            )
+            .order_by('-_avg_rating', '-_rev_count', '-id')
+        )
+        total_records = ordered_qs.count()
+        page_products = ordered_qs[first_row:last_row]
+    elif sort_by == 'most_viewed':
+        ordered_qs = (
+            qs.distinct()
+            .annotate(_view_count=Count('recentlyviewproduct', distinct=True))
+            .order_by('-_view_count', '-id')
+        )
+        total_records = ordered_qs.count()
+        page_products = ordered_qs[first_row:last_row]
+    elif sort_by == 'highest_discount':
+        ordered_qs = (
+            qs.distinct()
+            .annotate(
+                _disc_num=Case(
+                    When(discount__regex=r'^\d+(\.\d+)?$', then=Cast('discount', FloatField())),
+                    default=Value(0.0),
+                    output_field=FloatField(),
+                )
+            )
+            .order_by('-_disc_num', '-id')
+        )
+        total_records = ordered_qs.count()
+        page_products = ordered_qs[first_row:last_row]
+    elif sort_by == 'name_asc':
+        ordered_qs = qs.distinct().order_by('product_name', '-id')
+        total_records = ordered_qs.count()
+        page_products = ordered_qs[first_row:last_row]
+    elif sort_by == 'name_desc':
+        ordered_qs = qs.distinct().order_by('-product_name', '-id')
         total_records = ordered_qs.count()
         page_products = ordered_qs[first_row:last_row]
     elif sort_by == 'relevance' and search:
@@ -6608,6 +8333,21 @@ def web_product_list(request):
         'total_records': total_records,
         'current_page': page_number,
         'total_pages': total_pages,
+        'applied_sort': sort_by,
+        'sort_options': [
+            {'value': 'price_low_to_high', 'label': 'Price: Low to High'},
+            {'value': 'price_high_to_low', 'label': 'Price: High to Low'},
+            {'value': 'newest', 'label': 'Newest First'},
+            {'value': 'oldest', 'label': 'Oldest First'},
+            {'value': 'best_selling', 'label': 'Best Selling'},
+            {'value': 'top_rated', 'label': 'Top Rated'},
+            {'value': 'most_viewed', 'label': 'Most Viewed'},
+            {'value': 'highest_discount', 'label': 'Highest Discount'},
+            {'value': 'name_asc', 'label': 'Name: A to Z'},
+            {'value': 'name_desc', 'label': 'Name: Z to A'},
+            {'value': 'relevance', 'label': 'Relevance (Search)'},
+            {'value': 'random', 'label': 'Default / Random'},
+        ],
     }
     if seed is not None:
         res['seed'] = seed
@@ -6769,6 +8509,520 @@ def product_price_tier_delete(request):
     )
 
 
+def _get_web_search_context(request, data):
+    currency_code = data.get('currencyCode') or data.get('currency')
+    country_calling_code = data.get('countryCallingCode')
+    country_name_param = data.get('countryName')
+    forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR', '')
+    ip_address = (
+        data.get('ip_address')
+        or (forwarded_for.split(',')[0].strip() if forwarded_for else None)
+        or request.META.get('HTTP_X_REAL_IP')
+        or request.META.get('REMOTE_ADDR')
+    )
+    user_id = data.get('user_id') or data.get('customer') or data.get('customer_id')
+    if not user_id:
+        try:
+            from diabaApp.auth_helper import get_authenticated_customer
+            auth_cust, _ = get_authenticated_customer(request, allow_body_fallback=False)
+            if auth_cust:
+                user_id = auth_cust.id
+        except Exception:
+            pass
+
+    country_name = resolve_customer_country(
+        currency_code=currency_code,
+        country_calling_code=country_calling_code,
+        user_id=user_id,
+        country=country_name_param,
+        ip_address=ip_address,
+        default_country='Egypt',
+    )
+    return country_name, user_id, ip_address
+
+
+@csrf_exempt
+def web_search_suggestions(request):
+    """
+    GET / POST /api/web_search_suggestions/
+    Two-tier web search autocomplete with unaccented & spelling-mistake matching:
+      1. Priority 1: Matching product names (ProductDetail).
+      2. Priority 2 (fallback if no product matches): Matching categories & subcategories.
+    Paginated with `page_number` and `row_data`.
+    """
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    data = _parse_json_or_params(request)
+    raw_search = (
+        data.get('search')
+        or data.get('q')
+        or data.get('search_key')
+        or data.get('keyword')
+        or ''
+    )
+    search_str = re.sub(r'\s+', ' ', str(raw_search)).strip()
+    if search_str.lower() in ('null', 'none'):
+        search_str = ''
+
+    try:
+        page_number = max(int(data.get('page_number') or data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = min(max(int(data.get('row_data') or data.get('row_size') or 10), 1), 50)
+    except (ValueError, TypeError):
+        row_size = 10
+
+    if not search_str:
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Empty search query',
+                'match_type': 'none',
+                'data': [],
+                'total_records': 0,
+                'current_page': page_number,
+                'total_pages': 1,
+            }),
+            content_type='application/json',
+            status=200,
+        )
+
+    country_id = data.get('country_id')
+    if country_id in [None, '', 'null', 'None']:
+        country_id = None
+
+    base_qs = (
+        models.ProductDetail.objects.filter(
+            status='Active',
+            is_deleted=False,
+            product_verification='Approved',
+        )
+        .exclude(category__category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort'])
+    )
+    if country_id is not None:
+        base_qs = base_qs.filter(available_country=country_id)
+
+    # Priority 1: Product name search (unaccent + fuzzy/trigram)
+    matched_ids = smart_product_search(
+        search_str,
+        base_queryset=base_qs,
+        enable_ai=False,
+        return_ids=True,
+    )
+
+    first_row = (page_number - 1) * row_size
+    last_row = page_number * row_size
+
+    if matched_ids:
+        total_records = len(matched_ids)
+        total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+        page_ids = matched_ids[first_row:last_row]
+        prod_map = {
+            p.id: p
+            for p in models.ProductDetail.objects.filter(id__in=page_ids).only(
+                'id', 'product_name', 'product_name_french', 'product_image_1'
+            )
+        }
+        items = []
+        for pid in page_ids:
+            p = prod_map.get(pid)
+            if not p:
+                continue
+            img_url = None
+            try:
+                img_url = p.product_image_1.url if p.product_image_1 else None
+            except Exception:
+                img_url = None
+            items.append({
+                'type': 'product',
+                'id': p.id,
+                'product_ref': generate_product_ref(p.id),
+                'title': p.product_name,
+                'title_french': p.product_name_french,
+                'image': img_url,
+            })
+
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Product suggestions retrieved successfully',
+                'match_type': 'product',
+                'data': items,
+                'total_records': total_records,
+                'current_page': page_number,
+                'total_pages': total_pages,
+            }),
+            content_type='application/json',
+            status=200,
+        )
+
+    # Priority 2: Fallback to Category & Subcategory (unaccent + spelling mistake)
+    norm_query = _normalize_unaccent(search_str)
+    scored_cats = []
+
+    for cat in models.CategoryDetail.objects.filter(status='Active').exclude(
+        category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort']
+    ):
+        score = max(
+            _fuzzy_tag_score(norm_query, cat.category),
+            _fuzzy_tag_score(norm_query, cat.category_french),
+        )
+        if score > 0.0:
+            img_url = None
+            try:
+                img_url = cat.image.url if cat.image else None
+            except Exception:
+                img_url = None
+            scored_cats.append((score, 1, cat.id, {
+                'type': 'category',
+                'id': cat.id,
+                'title': cat.category,
+                'title_french': cat.category_french,
+                'image': img_url,
+            }))
+
+    for sub in models.SubCategoryDetail.objects.filter(status='Active').select_related('category'):
+        if sub.category and sub.category.category in ['Univers Intime et Confort', 'Intimate Universe and Comfort']:
+            continue
+        score = max(
+            _fuzzy_tag_score(norm_query, sub.subcategory),
+            _fuzzy_tag_score(norm_query, sub.subcategory_french),
+        )
+        if score > 0.0:
+            img_url = None
+            try:
+                img_url = sub.image.url if sub.image else None
+            except Exception:
+                img_url = None
+            scored_cats.append((score, 0, sub.id, {
+                'type': 'subcategory',
+                'id': sub.id,
+                'title': sub.subcategory,
+                'title_french': sub.subcategory_french,
+                'category_id': sub.category_id,
+                'image': img_url,
+            }))
+
+    scored_cats.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    total_records = len(scored_cats)
+    total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+    page_items = [entry[3] for entry in scored_cats[first_row:last_row]]
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Category and subcategory suggestions retrieved successfully',
+            'match_type': 'category_subcategory' if total_records > 0 else 'none',
+            'data': page_items,
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def web_search_results(request):
+    """
+    GET / POST /api/web_search_results/
+    Paginated product results when user clicks a suggestion (type='product'|'category'|'subcategory', id)
+    or submits a free-text search query (`search` / `q`).
+    """
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    data = _parse_json_or_params(request)
+    country_name, user_id, ip_address = _get_web_search_context(request, data)
+
+    try:
+        page_number = max(int(data.get('page_number') or data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = min(max(int(data.get('row_data') or data.get('row_size') or 20), 1), 50)
+    except (ValueError, TypeError):
+        row_size = 20
+
+    first_row = (page_number - 1) * row_size
+    last_row = page_number * row_size
+
+    item_type = str(data.get('type') or '').strip().lower()
+    item_id = data.get('id')
+    if item_id in [None, '', 'null', 'None']:
+        item_id = None
+    country_id = data.get('country_id')
+    if country_id in [None, '', 'null', 'None']:
+        country_id = None
+
+    raw_search = (
+        data.get('search')
+        or data.get('q')
+        or data.get('search_key')
+        or data.get('keyword')
+        or ''
+    )
+    search_str = re.sub(r'\s+', ' ', str(raw_search)).strip()
+    if search_str.lower() in ('null', 'none'):
+        search_str = ''
+
+    base_qs = (
+        models.ProductDetail.objects.filter(
+            status='Active',
+            is_deleted=False,
+            product_verification='Approved',
+        )
+        .exclude(category__category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort'])
+        .select_related('category', 'subcategory', 'country_of_origin')
+    )
+    if country_id is not None:
+        base_qs = base_qs.filter(available_country=country_id)
+
+    page_products = []
+    total_records = 0
+
+    if item_type == 'product' and item_id is not None:
+        clicked_prod = base_qs.filter(id=item_id).first()
+        if clicked_prod:
+            result_qs = _expand_product_with_related(base_qs, clicked_prod)
+            total_records = result_qs.count()
+            page_products = list(result_qs[first_row:last_row])
+    elif item_type == 'category' and item_id is not None:
+        result_qs = base_qs.filter(category_id=item_id).order_by('-id')
+        total_records = result_qs.count()
+        page_products = list(result_qs[first_row:last_row])
+    elif item_type == 'subcategory' and item_id is not None:
+        result_qs = base_qs.filter(subcategory_id=item_id).order_by('-id')
+        total_records = result_qs.count()
+        page_products = list(result_qs[first_row:last_row])
+    elif search_str:
+        matched_ids = smart_product_search(
+            search_str,
+            base_queryset=base_qs,
+            return_ids=True,
+        )
+        if not matched_ids:
+            norm_query = _normalize_unaccent(search_str)
+            cat_ids = [
+                c.id for c in models.CategoryDetail.objects.filter(status='Active')
+                if max(_fuzzy_tag_score(norm_query, c.category), _fuzzy_tag_score(norm_query, c.category_french)) > 0.0
+            ]
+            sub_ids = [
+                s.id for s in models.SubCategoryDetail.objects.filter(status='Active')
+                if max(_fuzzy_tag_score(norm_query, s.subcategory), _fuzzy_tag_score(norm_query, s.subcategory_french)) > 0.0
+            ]
+            if cat_ids or sub_ids:
+                fallback_qs = base_qs.filter(Q(category_id__in=cat_ids) | Q(subcategory_id__in=sub_ids)).order_by('-id')
+                matched_ids = list(fallback_qs.values_list('id', flat=True))
+
+        total_records = len(matched_ids)
+        page_ids = matched_ids[first_row:last_row]
+        if page_ids:
+            prod_map = {p.id: p for p in base_qs.filter(id__in=page_ids)}
+            page_products = [prod_map[pid] for pid in page_ids if pid in prod_map]
+    else:
+        result_qs = base_qs.order_by('-id')
+        total_records = result_qs.count()
+        page_products = list(result_qs[first_row:last_row])
+
+    if search_str or item_id is not None:
+        track_user_activity(
+            action_type='SEARCH',
+            customer_id=user_id,
+            search_keyword=search_str or f"{item_type}:{item_id}",
+            country=country_name,
+            device_type='web',
+            ip_address=ip_address,
+            metadata={'type': item_type or 'text', 'id': item_id, 'results_count': total_records},
+        )
+
+    total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+    serialized = WebProductDataSerializer(page_products, many=True, context={'country': country_name}).data
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Search results retrieved successfully',
+            'data': serialized,
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def web_search_by_image(request):
+    """
+    POST /api/web_search_by_image/
+    Website visual product search using CLIP + FAISS.
+    Accepts multipart/form-data with `image` file and optional
+    `currencyCode`, `countryName`, `countryCallingCode`, `country_id`, `page_number`, `row_data`.
+    """
+    if request.method != 'POST':
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'POST method required'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    data = {}
+    for k, v in request.POST.items():
+        data[k] = v
+    for k, v in request.GET.items():
+        data.setdefault(k, v)
+
+    image_file = request.FILES.get('image')
+    if not image_file:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'image file is required'}),
+            content_type='application/json',
+            status=400,
+        )
+
+    country_name, user_id, ip_address = _get_web_search_context(request, data)
+
+    try:
+        page_number = max(int(data.get('page_number') or data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = min(max(int(data.get('row_data') or data.get('row_size') or 20), 1), 50)
+    except (ValueError, TypeError):
+        row_size = 20
+
+    country_id = data.get('country_id')
+    if country_id in [None, '', 'null', 'None']:
+        country_id = None
+
+    try:
+        query_vector = extract_features_from_file(image_file)
+        if query_vector is None or query_vector.size == 0:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'Failed to extract image features'}),
+                content_type='application/json',
+                status=400,
+            )
+
+        query_vector = np.asarray(query_vector, dtype='float32').reshape(1, -1)
+        norm = np.linalg.norm(query_vector, axis=1, keepdims=True)
+        if norm[0][0] > 0:
+            query_vector = query_vector / norm
+
+        index, ids = get_faiss_index()
+        if index is None or ids is None:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'FAISS index unavailable'}),
+                content_type='application/json',
+                status=500,
+            )
+
+        results = search_similar_products(query_vector=query_vector, index=index, ids=ids, top_k=50)
+        final_results = rank_products(results) if results else []
+
+        base_qs = (
+            models.ProductDetail.objects.filter(
+                status='Active',
+                is_deleted=False,
+                product_verification='Approved',
+            )
+            .exclude(category__category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort'])
+            .select_related('category', 'subcategory', 'country_of_origin')
+        )
+        if country_id is not None:
+            base_qs = base_qs.filter(available_country=country_id)
+
+        similarity_map = {}
+        ordered_ids = []
+        dominant_subcategory = ''
+        is_fallback = False
+
+        if final_results:
+            for item in final_results:
+                pid = item.get('id')
+                if pid and pid not in similarity_map:
+                    similarity_map[pid] = item.get('similarity')
+                    ordered_ids.append(pid)
+
+            valid_ids = set(base_qs.filter(id__in=ordered_ids).values_list('id', flat=True))
+            ordered_ids = [pid for pid in ordered_ids if pid in valid_ids]
+
+            subcategories = [p.get('subcategory') for p in final_results if p.get('subcategory')]
+            if subcategories:
+                dominant_subcategory = Counter(subcategories).most_common(1)[0][0]
+
+        if not ordered_ids:
+            is_fallback = True
+            ordered_ids = list(base_qs.order_by('-id').values_list('id', flat=True)[:20])
+
+        total_records = len(ordered_ids)
+        total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+        first_row = (page_number - 1) * row_size
+        last_row = page_number * row_size
+        page_ids = ordered_ids[first_row:last_row]
+
+        prod_map = {p.id: p for p in base_qs.filter(id__in=page_ids)} if page_ids else {}
+        page_products = [prod_map[pid] for pid in page_ids if pid in prod_map]
+
+        serialized = WebProductDataSerializer(page_products, many=True, context={'country': country_name}).data
+        for item_dict in serialized:
+            pid = item_dict.get('id')
+            if pid in similarity_map:
+                item_dict['similarity'] = round(float(similarity_map[pid]), 4)
+
+        top_sim = max(similarity_map.values()) if similarity_map else 0.0
+        track_user_activity(
+            action_type='SEARCH',
+            customer_id=user_id,
+            search_keyword=dominant_subcategory or 'image_search',
+            country=country_name,
+            device_type='web',
+            ip_address=ip_address,
+            metadata={
+                'search_type': 'image',
+                'predicted_subcategory': dominant_subcategory,
+                'top_similarity': round(float(top_sim), 4),
+                'results_count': total_records,
+                'is_fallback': is_fallback,
+            },
+        )
+
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Image search results retrieved successfully',
+                'predicted_subcategory': dominant_subcategory,
+                'is_fallback': is_fallback,
+                'data': serialized,
+                'total_records': total_records,
+                'current_page': page_number,
+                'total_pages': total_pages,
+            }),
+            content_type='application/json',
+            status=200,
+        )
+    except Exception as exc:
+        logger.exception("web_search_by_image error: %s", exc)
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': str(exc)}),
+            content_type='application/json',
+            status=500,
+        )
+
+
 @csrf_exempt
 def web_product_detail(request):
     """
@@ -6830,6 +9084,66 @@ def web_product_detail(request):
             status=404
         )
 
+    return _build_web_product_detail_response(request, product, python_data, auth_customer)
+
+
+@csrf_exempt
+def web_product_detail_by_ref(request, product_ref):
+    """
+    Website product detail endpoint by signed product reference.
+    Endpoint: GET /api/products/ref/{product_ref}/
+    Validates Django signed reference, enforces active & non-deleted product visibility,
+    and returns the standard web product detail response.
+    """
+    if request.method != "GET":
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405
+        )
+
+    from diabaApp.auth_helper import get_authenticated_customer, get_token_from_request
+    token = get_token_from_request(request)
+    auth_customer = None
+    if token:
+        auth_customer, err = get_authenticated_customer(request, allow_body_fallback=False)
+        if err or not auth_customer:
+            return HttpResponse(
+                JSONRenderer().render({
+                    'status': False,
+                    'message': (err or {}).get('message', 'Authentication failed'),
+                    'code': (err or {}).get('error', 'unauthorized'),
+                }),
+                content_type='application/json',
+                status=401
+            )
+
+    try:
+        product_id = resolve_product_ref(product_ref)
+    except InvalidProductReference:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Invalid or malformed product reference'}),
+            content_type='application/json',
+            status=400
+        )
+
+    product = (
+        models.ProductDetail.objects.filter(id=product_id, status='Active', is_deleted=False)
+        .select_related('subcategory', 'category', 'country_of_origin')
+        .first()
+    )
+    if not product:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Product not found'}),
+            content_type='application/json',
+            status=404
+        )
+
+    python_data = {k: v for k, v in request.GET.items()}
+    return _build_web_product_detail_response(request, product, python_data, auth_customer)
+
+def _build_web_product_detail_response(request, product, python_data, auth_customer):
+    """Build the website product detail JSON response for a resolved ProductDetail."""
     currencyCode = python_data.get('currencyCode') or python_data.get('currency')
     countryCallingCode = python_data.get('countryCallingCode')
     country_param = python_data.get('countryName')
@@ -7037,13 +9351,116 @@ def web_product_detail(request):
 
     product_tiers, list_model = _attach_price_tiers_to_models(product.id, list_model, country_name=country)
     data['price_tiers'] = product_tiers
+    data['has_price_tiers'] = bool(product_tiers)
+
+    # Resolve selected quantity & optional variant for quantity-wise slab pricing
+    try:
+        min_qty = max(int(product.min_order_quantity or 1), 1)
+    except (ValueError, TypeError):
+        min_qty = 1
+    try:
+        raw_qty = python_data.get('quantity')
+        selected_qty = max(int(raw_qty), 1) if raw_qty not in [None, '', 'null', 'None'] else min_qty
+    except (ValueError, TypeError):
+        selected_qty = min_qty
+
+    selected_variant_id = python_data.get('variant_id') or python_data.get('variant')
+    selected_variant = None
+    if selected_variant_id not in [None, '', 'null', 'None']:
+        selected_variant = models.ProductModelVariant.objects.filter(
+            id=selected_variant_id, model__product_id=product.id
+        ).first()
+
+    from diabaApp.serializer import format_product_price
+
+    # Attach selected-quantity pricing to each variant
+    has_positive_variant_price = False
+    for m_dict in list_model:
+        for v_dict in m_dict.get('variants', []):
+            v_tiers = v_dict.get('price_tiers') or []
+            v_dict['has_price_tiers'] = bool(v_tiers)
+            vid = v_dict.get('id')
+            v_obj = next((v for v in all_variants if v.id == vid), None)
+            v_usd, v_matched_tier = get_unit_price_for_quantity(product, selected_qty, variant=v_obj)
+            if v_usd > 0:
+                has_positive_variant_price = True
+            v_dict['selected_quantity'] = selected_qty
+            v_dict['selected_unit_price'] = format_product_price(v_usd, country_name=country, as_raw_number=True)
+            v_dict['selected_unit_price_view'] = format_product_price(v_usd, country_name=country, as_raw_number=False)
+            v_dict['selected_total_price'] = format_product_price(v_usd * selected_qty, country_name=country, as_raw_number=True)
+            v_dict['selected_total_price_view'] = format_product_price(v_usd * selected_qty, country_name=country, as_raw_number=False)
+            v_dict['matched_tier'] = serialize_price_tiers([v_matched_tier], country_name=country)[0] if v_matched_tier else None
+
+    unit_price_usd, matched_tier = get_unit_price_for_quantity(product, selected_qty, variant=selected_variant)
+    is_inquiry_product = bool(getattr(product, 'is_inquiry', False)) or (
+        unit_price_usd <= 0 and not has_positive_variant_price and not product_tiers
+    )
+
+    if is_inquiry_product and unit_price_usd <= 0:
+        selected_pricing = {
+            'quantity': selected_qty,
+            'variant_id': selected_variant.id if selected_variant else None,
+            'unit_price_usd': 0.0,
+            'unit_price': 0,
+            'unit_price_view': format_product_price(0, country_name=country, as_raw_number=False),
+            'total_price': 0,
+            'total_price_view': format_product_price(0, country_name=country, as_raw_number=False),
+            'matched_tier': None,
+            'is_inquiry': True,
+            'price_on_request': True,
+        }
+    else:
+        selected_pricing = {
+            'quantity': selected_qty,
+            'variant_id': selected_variant.id if selected_variant else None,
+            'unit_price_usd': unit_price_usd,
+            'unit_price': format_product_price(unit_price_usd, country_name=country, as_raw_number=True),
+            'unit_price_view': format_product_price(unit_price_usd, country_name=country, as_raw_number=False),
+            'total_price': format_product_price(unit_price_usd * selected_qty, country_name=country, as_raw_number=True),
+            'total_price_view': format_product_price(unit_price_usd * selected_qty, country_name=country, as_raw_number=False),
+            'matched_tier': serialize_price_tiers([matched_tier], country_name=country)[0] if matched_tier else None,
+            'is_inquiry': is_inquiry_product,
+            'price_on_request': False,
+        }
+
+    inquiry_setting = cache.get_or_set(
+        'inquiry_setting_first',
+        lambda: models.InquirySetting.objects.all().first(),
+        300,
+    )
+    inquiry_info = {
+        'is_inquiry': is_inquiry_product,
+        'can_add_to_cart': not is_inquiry_product,
+        'requires_inquiry': is_inquiry_product,
+        'inquiry_endpoint': '/api/web_product_inquiry_create/',
+        'is_free_inquiry': bool(inquiry_setting.free_inquiry) if inquiry_setting else False,
+        'inquiry_price': float(inquiry_setting.inquiry_price) if (inquiry_setting and inquiry_setting.inquiry_price is not None) else 0.0,
+        'inquiry_currency': (inquiry_setting.inquiry_currency or 'XOF').upper() if inquiry_setting else 'XOF',
+        'prefill': {
+            'product_id': product.id,
+            'product_name': product.product_name,
+            'product_name_french': product.product_name_french,
+            'quantity': selected_qty,
+            'image': all_images[0] if all_images else None,
+        },
+    }
+
+    data['product_ref'] = generate_product_ref(product.id)
+    data['is_inquiry'] = is_inquiry_product
+    data['can_add_to_cart'] = not is_inquiry_product
+    data['selected_pricing'] = selected_pricing
+    data['inquiry_info'] = inquiry_info
 
     res = {
         'status': True,
         'is_authenticated': bool(auth_customer),
+        'is_inquiry': is_inquiry_product,
+        'can_add_to_cart': not is_inquiry_product,
         'data': data,
         'models': list_model,
         'price_tiers': product_tiers,
+        'selected_pricing': selected_pricing,
+        'inquiry_info': inquiry_info,
         'list_related_product': list_related_product,
         'recently_viewed_products': recently_viewed_products,
         'wishlist_flag': wishlist_flag,
@@ -7192,6 +9609,165 @@ def product_price_tier_list(request):
 
 
 @csrf_exempt
+def web_search_by_image(request):
+    """
+    POST /api/web_search_by_image/
+    Website visual product search using CLIP + FAISS.
+    Accepts multipart/form-data with `image` file and optional
+    `currencyCode`, `countryName`, `countryCallingCode`, `country_id`, `page_number`, `row_data`.
+    """
+    if request.method != 'POST':
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'POST method required'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    data = {}
+    for k, v in request.POST.items():
+        data[k] = v
+    for k, v in request.GET.items():
+        data.setdefault(k, v)
+
+    image_file = request.FILES.get('image')
+    if not image_file:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'image file is required'}),
+            content_type='application/json',
+            status=400,
+        )
+
+    country_name, user_id, ip_address = _get_web_search_context(request, data)
+
+    try:
+        page_number = max(int(data.get('page_number') or data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = min(max(int(data.get('row_data') or data.get('row_size') or 20), 1), 50)
+    except (ValueError, TypeError):
+        row_size = 20
+
+    country_id = data.get('country_id')
+    if country_id in [None, '', 'null', 'None']:
+        country_id = None
+
+    try:
+        query_vector = extract_features_from_file(image_file)
+        if query_vector is None or query_vector.size == 0:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'Failed to extract image features'}),
+                content_type='application/json',
+                status=400,
+            )
+
+        query_vector = np.asarray(query_vector, dtype='float32').reshape(1, -1)
+        norm = np.linalg.norm(query_vector, axis=1, keepdims=True)
+        if norm[0][0] > 0:
+            query_vector = query_vector / norm
+
+        index, ids = get_faiss_index()
+        if index is None or ids is None:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'FAISS index unavailable'}),
+                content_type='application/json',
+                status=500,
+            )
+
+        results = search_similar_products(query_vector=query_vector, index=index, ids=ids, top_k=50)
+        final_results = rank_products(results) if results else []
+
+        base_qs = (
+            models.ProductDetail.objects.filter(
+                status='Active',
+                is_deleted=False,
+                product_verification='Approved',
+            )
+            .exclude(category__category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort'])
+            .select_related('category', 'subcategory', 'country_of_origin')
+        )
+        if country_id is not None:
+            base_qs = base_qs.filter(available_country=country_id)
+
+        similarity_map = {}
+        ordered_ids = []
+        dominant_subcategory = ''
+        is_fallback = False
+
+        if final_results:
+            for item in final_results:
+                pid = item.get('id')
+                if pid and pid not in similarity_map:
+                    similarity_map[pid] = item.get('similarity')
+                    ordered_ids.append(pid)
+
+            valid_ids = set(base_qs.filter(id__in=ordered_ids).values_list('id', flat=True))
+            ordered_ids = [pid for pid in ordered_ids if pid in valid_ids]
+
+            subcategories = [p.get('subcategory') for p in final_results if p.get('subcategory')]
+            if subcategories:
+                dominant_subcategory = Counter(subcategories).most_common(1)[0][0]
+
+        if not ordered_ids:
+            is_fallback = True
+            ordered_ids = list(base_qs.order_by('-id').values_list('id', flat=True)[:20])
+
+        total_records = len(ordered_ids)
+        total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+        first_row = (page_number - 1) * row_size
+        last_row = page_number * row_size
+        page_ids = ordered_ids[first_row:last_row]
+
+        prod_map = {p.id: p for p in base_qs.filter(id__in=page_ids)} if page_ids else {}
+        page_products = [prod_map[pid] for pid in page_ids if pid in prod_map]
+
+        serialized = WebProductDataSerializer(page_products, many=True, context={'country': country_name}).data
+        for item_dict in serialized:
+            pid = item_dict.get('id')
+            if pid in similarity_map:
+                item_dict['similarity'] = round(float(similarity_map[pid]), 4)
+
+        top_sim = max(similarity_map.values()) if similarity_map else 0.0
+        track_user_activity(
+            action_type='SEARCH',
+            customer_id=user_id,
+            search_keyword=dominant_subcategory or 'image_search',
+            country=country_name,
+            device_type='web',
+            ip_address=ip_address,
+            metadata={
+                'search_type': 'image',
+                'predicted_subcategory': dominant_subcategory,
+                'top_similarity': round(float(top_sim), 4),
+                'results_count': total_records,
+                'is_fallback': is_fallback,
+            },
+        )
+
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Image search results retrieved successfully',
+                'predicted_subcategory': dominant_subcategory,
+                'is_fallback': is_fallback,
+                'data': serialized,
+                'total_records': total_records,
+                'current_page': page_number,
+                'total_pages': total_pages,
+            }),
+            content_type='application/json',
+            status=200,
+        )
+    except Exception as exc:
+        logger.exception("web_search_by_image error: %s", exc)
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': str(exc)}),
+            content_type='application/json',
+            status=500,
+        )
+
+
+@csrf_exempt
 def product_price_tier_delete(request):
     """
     Soft-delete a specific price tier by id, or all tiers for (product_id, variant_id).
@@ -7226,3 +9802,1031 @@ def product_price_tier_delete(request):
         content_type='application/json',
         status=200,
     )
+
+
+def _get_web_search_context(request, data):
+    currency_code = data.get('currencyCode') or data.get('currency')
+    country_calling_code = data.get('countryCallingCode')
+    country_name_param = data.get('countryName')
+    forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR', '')
+    ip_address = (
+        data.get('ip_address')
+        or (forwarded_for.split(',')[0].strip() if forwarded_for else None)
+        or request.META.get('HTTP_X_REAL_IP')
+        or request.META.get('REMOTE_ADDR')
+    )
+    user_id = data.get('user_id') or data.get('customer') or data.get('customer_id')
+    if not user_id:
+        try:
+            from diabaApp.auth_helper import get_authenticated_customer
+            auth_cust, _ = get_authenticated_customer(request, allow_body_fallback=False)
+            if auth_cust:
+                user_id = auth_cust.id
+        except Exception:
+            pass
+
+    country_name = resolve_customer_country(
+        currency_code=currency_code,
+        country_calling_code=country_calling_code,
+        user_id=user_id,
+        country=country_name_param,
+        ip_address=ip_address,
+        default_country='Egypt',
+    )
+    return country_name, user_id, ip_address
+
+
+@csrf_exempt
+def web_search_suggestions(request):
+    """
+    GET / POST /api/web_search_suggestions/
+    Two-tier web search autocomplete with unaccented & spelling-mistake matching:
+      1. Priority 1: Matching product names (ProductDetail).
+      2. Priority 2 (fallback if no product matches): Matching categories & subcategories.
+    Paginated with `page_number` and `row_data`.
+    """
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    data = _parse_json_or_params(request)
+    raw_search = (
+        data.get('search')
+        or data.get('q')
+        or data.get('search_key')
+        or data.get('keyword')
+        or ''
+    )
+    search_str = re.sub(r'\s+', ' ', str(raw_search)).strip()
+    if search_str.lower() in ('null', 'none'):
+        search_str = ''
+
+    try:
+        page_number = max(int(data.get('page_number') or data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = min(max(int(data.get('row_data') or data.get('row_size') or 10), 1), 50)
+    except (ValueError, TypeError):
+        row_size = 10
+
+    if not search_str:
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Empty search query',
+                'match_type': 'none',
+                'data': [],
+                'total_records': 0,
+                'current_page': page_number,
+                'total_pages': 1,
+            }),
+            content_type='application/json',
+            status=200,
+        )
+
+    country_id = data.get('country_id')
+    if country_id in [None, '', 'null', 'None']:
+        country_id = None
+
+    base_qs = (
+        models.ProductDetail.objects.filter(
+            status='Active',
+            is_deleted=False,
+            product_verification='Approved',
+        )
+        .exclude(category__category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort'])
+    )
+    if country_id is not None:
+        base_qs = base_qs.filter(available_country=country_id)
+
+    # Priority 1: Product name search (unaccent + fuzzy/trigram)
+    matched_ids = smart_product_search(
+        search_str,
+        base_queryset=base_qs,
+        enable_ai=False,
+        return_ids=True,
+    )
+
+    first_row = (page_number - 1) * row_size
+    last_row = page_number * row_size
+
+    if matched_ids:
+        total_records = len(matched_ids)
+        total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+        page_ids = matched_ids[first_row:last_row]
+        prod_map = {
+            p.id: p
+            for p in models.ProductDetail.objects.filter(id__in=page_ids).only(
+                'id', 'product_name', 'product_name_french', 'product_image_1'
+            )
+        }
+        items = []
+        for pid in page_ids:
+            p = prod_map.get(pid)
+            if not p:
+                continue
+            img_url = None
+            try:
+                img_url = p.product_image_1.url if p.product_image_1 else None
+            except Exception:
+                img_url = None
+            items.append({
+                'type': 'product',
+                'id': p.id,
+                'product_ref': generate_product_ref(p.id),
+                'title': p.product_name,
+                'title_french': p.product_name_french,
+                'image': img_url,
+            })
+
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Product suggestions retrieved successfully',
+                'match_type': 'product',
+                'data': items,
+                'total_records': total_records,
+                'current_page': page_number,
+                'total_pages': total_pages,
+            }),
+            content_type='application/json',
+            status=200,
+        )
+
+    # Priority 2: Fallback to Category & Subcategory (unaccent + spelling mistake)
+    norm_query = _normalize_unaccent(search_str)
+    scored_cats = []
+
+    for cat in models.CategoryDetail.objects.filter(status='Active').exclude(
+        category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort']
+    ):
+        score = max(
+            _fuzzy_tag_score(norm_query, cat.category),
+            _fuzzy_tag_score(norm_query, cat.category_french),
+        )
+        if score > 0.0:
+            img_url = None
+            try:
+                img_url = cat.image.url if cat.image else None
+            except Exception:
+                img_url = None
+            scored_cats.append((score, 1, cat.id, {
+                'type': 'category',
+                'id': cat.id,
+                'title': cat.category,
+                'title_french': cat.category_french,
+                'image': img_url,
+            }))
+
+    for sub in models.SubCategoryDetail.objects.filter(status='Active').select_related('category'):
+        if sub.category and sub.category.category in ['Univers Intime et Confort', 'Intimate Universe and Comfort']:
+            continue
+        score = max(
+            _fuzzy_tag_score(norm_query, sub.subcategory),
+            _fuzzy_tag_score(norm_query, sub.subcategory_french),
+        )
+        if score > 0.0:
+            img_url = None
+            try:
+                img_url = sub.image.url if sub.image else None
+            except Exception:
+                img_url = None
+            scored_cats.append((score, 0, sub.id, {
+                'type': 'subcategory',
+                'id': sub.id,
+                'title': sub.subcategory,
+                'title_french': sub.subcategory_french,
+                'category_id': sub.category_id,
+                'image': img_url,
+            }))
+
+    scored_cats.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    total_records = len(scored_cats)
+    total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+    page_items = [entry[3] for entry in scored_cats[first_row:last_row]]
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Category and subcategory suggestions retrieved successfully',
+            'match_type': 'category_subcategory' if total_records > 0 else 'none',
+            'data': page_items,
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def web_search_results(request):
+    """
+    GET / POST /api/web_search_results/
+    Paginated product results when user clicks a suggestion (type='product'|'category'|'subcategory', id)
+    or submits a free-text search query (`search` / `q`).
+    """
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    data = _parse_json_or_params(request)
+    country_name, user_id, ip_address = _get_web_search_context(request, data)
+
+    try:
+        page_number = max(int(data.get('page_number') or data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = min(max(int(data.get('row_data') or data.get('row_size') or 20), 1), 50)
+    except (ValueError, TypeError):
+        row_size = 20
+
+    first_row = (page_number - 1) * row_size
+    last_row = page_number * row_size
+
+    item_type = str(data.get('type') or '').strip().lower()
+    item_id = data.get('id')
+    if item_id in [None, '', 'null', 'None']:
+        item_id = None
+    country_id = data.get('country_id')
+    if country_id in [None, '', 'null', 'None']:
+        country_id = None
+
+    raw_search = (
+        data.get('search')
+        or data.get('q')
+        or data.get('search_key')
+        or data.get('keyword')
+        or ''
+    )
+    search_str = re.sub(r'\s+', ' ', str(raw_search)).strip()
+    if search_str.lower() in ('null', 'none'):
+        search_str = ''
+
+    base_qs = (
+        models.ProductDetail.objects.filter(
+            status='Active',
+            is_deleted=False,
+            product_verification='Approved',
+        )
+        .exclude(category__category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort'])
+        .select_related('category', 'subcategory', 'country_of_origin')
+    )
+    if country_id is not None:
+        base_qs = base_qs.filter(available_country=country_id)
+
+    page_products = []
+    total_records = 0
+
+    if item_type == 'product' and item_id is not None:
+        clicked_prod = base_qs.filter(id=item_id).first()
+        if clicked_prod:
+            result_qs = _expand_product_with_related(base_qs, clicked_prod)
+            total_records = result_qs.count()
+            page_products = list(result_qs[first_row:last_row])
+    elif item_type == 'category' and item_id is not None:
+        result_qs = base_qs.filter(category_id=item_id).order_by('-id')
+        total_records = result_qs.count()
+        page_products = list(result_qs[first_row:last_row])
+    elif item_type == 'subcategory' and item_id is not None:
+        result_qs = base_qs.filter(subcategory_id=item_id).order_by('-id')
+        total_records = result_qs.count()
+        page_products = list(result_qs[first_row:last_row])
+    elif search_str:
+        matched_ids = smart_product_search(
+            search_str,
+            base_queryset=base_qs,
+            return_ids=True,
+        )
+        if not matched_ids:
+            norm_query = _normalize_unaccent(search_str)
+            cat_ids = [
+                c.id for c in models.CategoryDetail.objects.filter(status='Active')
+                if max(_fuzzy_tag_score(norm_query, c.category), _fuzzy_tag_score(norm_query, c.category_french)) > 0.0
+            ]
+            sub_ids = [
+                s.id for s in models.SubCategoryDetail.objects.filter(status='Active')
+                if max(_fuzzy_tag_score(norm_query, s.subcategory), _fuzzy_tag_score(norm_query, s.subcategory_french)) > 0.0
+            ]
+            if cat_ids or sub_ids:
+                fallback_qs = base_qs.filter(Q(category_id__in=cat_ids) | Q(subcategory_id__in=sub_ids)).order_by('-id')
+                matched_ids = list(fallback_qs.values_list('id', flat=True))
+
+        total_records = len(matched_ids)
+        page_ids = matched_ids[first_row:last_row]
+        if page_ids:
+            prod_map = {p.id: p for p in base_qs.filter(id__in=page_ids)}
+            page_products = [prod_map[pid] for pid in page_ids if pid in prod_map]
+    else:
+        result_qs = base_qs.order_by('-id')
+        total_records = result_qs.count()
+        page_products = list(result_qs[first_row:last_row])
+
+    if search_str or item_id is not None:
+        track_user_activity(
+            action_type='SEARCH',
+            customer_id=user_id,
+            search_keyword=search_str or f"{item_type}:{item_id}",
+            country=country_name,
+            device_type='web',
+            ip_address=ip_address,
+            metadata={'type': item_type or 'text', 'id': item_id, 'results_count': total_records},
+        )
+
+    total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+    serialized = WebProductDataSerializer(page_products, many=True, context={'country': country_name}).data
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Search results retrieved successfully',
+            'data': serialized,
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def web_search_by_image(request):
+    """
+    POST /api/web_search_by_image/
+    Website visual product search using CLIP + FAISS.
+    Accepts multipart/form-data with `image` file and optional
+    `currencyCode`, `countryName`, `countryCallingCode`, `country_id`, `page_number`, `row_data`.
+    """
+    if request.method != 'POST':
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'POST method required'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    data = {}
+    for k, v in request.POST.items():
+        data[k] = v
+    for k, v in request.GET.items():
+        data.setdefault(k, v)
+
+    image_file = request.FILES.get('image')
+    if not image_file:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'image file is required'}),
+            content_type='application/json',
+            status=400,
+        )
+
+    country_name, user_id, ip_address = _get_web_search_context(request, data)
+
+    try:
+        page_number = max(int(data.get('page_number') or data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = min(max(int(data.get('row_data') or data.get('row_size') or 20), 1), 50)
+    except (ValueError, TypeError):
+        row_size = 20
+
+    country_id = data.get('country_id')
+    if country_id in [None, '', 'null', 'None']:
+        country_id = None
+
+    try:
+        query_vector = extract_features_from_file(image_file)
+        if query_vector is None or query_vector.size == 0:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'Failed to extract image features'}),
+                content_type='application/json',
+                status=400,
+            )
+
+        query_vector = np.asarray(query_vector, dtype='float32').reshape(1, -1)
+        norm = np.linalg.norm(query_vector, axis=1, keepdims=True)
+        if norm[0][0] > 0:
+            query_vector = query_vector / norm
+
+        index, ids = get_faiss_index()
+        if index is None or ids is None:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'FAISS index unavailable'}),
+                content_type='application/json',
+                status=500,
+            )
+
+        results = search_similar_products(query_vector=query_vector, index=index, ids=ids, top_k=50)
+        final_results = rank_products(results) if results else []
+
+        base_qs = (
+            models.ProductDetail.objects.filter(
+                status='Active',
+                is_deleted=False,
+                product_verification='Approved',
+            )
+            .exclude(category__category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort'])
+            .select_related('category', 'subcategory', 'country_of_origin')
+        )
+        if country_id is not None:
+            base_qs = base_qs.filter(available_country=country_id)
+
+        similarity_map = {}
+        ordered_ids = []
+        dominant_subcategory = ''
+        is_fallback = False
+
+        if final_results:
+            for item in final_results:
+                pid = item.get('id')
+                if pid and pid not in similarity_map:
+                    similarity_map[pid] = item.get('similarity')
+                    ordered_ids.append(pid)
+
+            valid_ids = set(base_qs.filter(id__in=ordered_ids).values_list('id', flat=True))
+            ordered_ids = [pid for pid in ordered_ids if pid in valid_ids]
+
+            subcategories = [p.get('subcategory') for p in final_results if p.get('subcategory')]
+            if subcategories:
+                dominant_subcategory = Counter(subcategories).most_common(1)[0][0]
+
+        if not ordered_ids:
+            is_fallback = True
+            ordered_ids = list(base_qs.order_by('-id').values_list('id', flat=True)[:20])
+
+        total_records = len(ordered_ids)
+        total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+        first_row = (page_number - 1) * row_size
+        last_row = page_number * row_size
+        page_ids = ordered_ids[first_row:last_row]
+
+        prod_map = {p.id: p for p in base_qs.filter(id__in=page_ids)} if page_ids else {}
+        page_products = [prod_map[pid] for pid in page_ids if pid in prod_map]
+
+        serialized = WebProductDataSerializer(page_products, many=True, context={'country': country_name}).data
+        for item_dict in serialized:
+            pid = item_dict.get('id')
+            if pid in similarity_map:
+                item_dict['similarity'] = round(float(similarity_map[pid]), 4)
+
+        top_sim = max(similarity_map.values()) if similarity_map else 0.0
+        track_user_activity(
+            action_type='SEARCH',
+            customer_id=user_id,
+            search_keyword=dominant_subcategory or 'image_search',
+            country=country_name,
+            device_type='web',
+            ip_address=ip_address,
+            metadata={
+                'search_type': 'image',
+                'predicted_subcategory': dominant_subcategory,
+                'top_similarity': round(float(top_sim), 4),
+                'results_count': total_records,
+                'is_fallback': is_fallback,
+            },
+        )
+
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Image search results retrieved successfully',
+                'predicted_subcategory': dominant_subcategory,
+                'is_fallback': is_fallback,
+                'data': serialized,
+                'total_records': total_records,
+                'current_page': page_number,
+                'total_pages': total_pages,
+            }),
+            content_type='application/json',
+            status=200,
+        )
+    except Exception as exc:
+        logger.exception("web_search_by_image error: %s", exc)
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': str(exc)}),
+            content_type='application/json',
+            status=500,
+        )
+
+
+def _get_web_search_context(request, data):
+    currency_code = data.get('currencyCode') or data.get('currency')
+    country_calling_code = data.get('countryCallingCode')
+    country_name_param = data.get('countryName')
+    forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR', '')
+    ip_address = (
+        data.get('ip_address')
+        or (forwarded_for.split(',')[0].strip() if forwarded_for else None)
+        or request.META.get('HTTP_X_REAL_IP')
+        or request.META.get('REMOTE_ADDR')
+    )
+    user_id = data.get('user_id') or data.get('customer') or data.get('customer_id')
+    if not user_id:
+        try:
+            from diabaApp.auth_helper import get_authenticated_customer
+            auth_cust, _ = get_authenticated_customer(request, allow_body_fallback=False)
+            if auth_cust:
+                user_id = auth_cust.id
+        except Exception:
+            pass
+
+    country_name = resolve_customer_country(
+        currency_code=currency_code,
+        country_calling_code=country_calling_code,
+        user_id=user_id,
+        country=country_name_param,
+        ip_address=ip_address,
+        default_country='Egypt',
+    )
+    return country_name, user_id, ip_address
+
+
+@csrf_exempt
+def web_search_suggestions(request):
+    """
+    GET / POST /api/web_search_suggestions/
+    Two-tier web search autocomplete with unaccented & spelling-mistake matching:
+      1. Priority 1: Matching product names (ProductDetail).
+      2. Priority 2 (fallback if no product matches): Matching categories & subcategories.
+    Paginated with `page_number` and `row_data`.
+    """
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    data = _parse_json_or_params(request)
+    raw_search = (
+        data.get('search')
+        or data.get('q')
+        or data.get('search_key')
+        or data.get('keyword')
+        or ''
+    )
+    search_str = re.sub(r'\s+', ' ', str(raw_search)).strip()
+    if search_str.lower() in ('null', 'none'):
+        search_str = ''
+
+    try:
+        page_number = max(int(data.get('page_number') or data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = min(max(int(data.get('row_data') or data.get('row_size') or 10), 1), 50)
+    except (ValueError, TypeError):
+        row_size = 10
+
+    if not search_str:
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Empty search query',
+                'match_type': 'none',
+                'data': [],
+                'total_records': 0,
+                'current_page': page_number,
+                'total_pages': 1,
+            }),
+            content_type='application/json',
+            status=200,
+        )
+
+    country_id = data.get('country_id')
+    if country_id in [None, '', 'null', 'None']:
+        country_id = None
+
+    base_qs = (
+        models.ProductDetail.objects.filter(
+            status='Active',
+            is_deleted=False,
+            product_verification='Approved',
+        )
+        .exclude(category__category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort'])
+    )
+    if country_id is not None:
+        base_qs = base_qs.filter(available_country=country_id)
+
+    # Priority 1: Product name search (unaccent + fuzzy/trigram)
+    matched_ids = smart_product_search(
+        search_str,
+        base_queryset=base_qs,
+        enable_ai=False,
+        return_ids=True,
+    )
+
+    first_row = (page_number - 1) * row_size
+    last_row = page_number * row_size
+
+    if matched_ids:
+        total_records = len(matched_ids)
+        total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+        page_ids = matched_ids[first_row:last_row]
+        prod_map = {
+            p.id: p
+            for p in models.ProductDetail.objects.filter(id__in=page_ids).only(
+                'id', 'product_name', 'product_name_french', 'product_image_1'
+            )
+        }
+        items = []
+        for pid in page_ids:
+            p = prod_map.get(pid)
+            if not p:
+                continue
+            img_url = None
+            try:
+                img_url = p.product_image_1.url if p.product_image_1 else None
+            except Exception:
+                img_url = None
+            items.append({
+                'type': 'product',
+                'id': p.id,
+                'product_ref': generate_product_ref(p.id),
+                'title': p.product_name,
+                'title_french': p.product_name_french,
+                'image': img_url,
+            })
+
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Product suggestions retrieved successfully',
+                'match_type': 'product',
+                'data': items,
+                'total_records': total_records,
+                'current_page': page_number,
+                'total_pages': total_pages,
+            }),
+            content_type='application/json',
+            status=200,
+        )
+
+    # Priority 2: Fallback to Category & Subcategory (unaccent + spelling mistake)
+    norm_query = _normalize_unaccent(search_str)
+    scored_cats = []
+
+    for cat in models.CategoryDetail.objects.filter(status='Active').exclude(
+        category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort']
+    ):
+        score = max(
+            _fuzzy_tag_score(norm_query, cat.category),
+            _fuzzy_tag_score(norm_query, cat.category_french),
+        )
+        if score > 0.0:
+            img_url = None
+            try:
+                img_url = cat.image.url if cat.image else None
+            except Exception:
+                img_url = None
+            scored_cats.append((score, 1, cat.id, {
+                'type': 'category',
+                'id': cat.id,
+                'title': cat.category,
+                'title_french': cat.category_french,
+                'image': img_url,
+            }))
+
+    for sub in models.SubCategoryDetail.objects.filter(status='Active').select_related('category'):
+        if sub.category and sub.category.category in ['Univers Intime et Confort', 'Intimate Universe and Comfort']:
+            continue
+        score = max(
+            _fuzzy_tag_score(norm_query, sub.subcategory),
+            _fuzzy_tag_score(norm_query, sub.subcategory_french),
+        )
+        if score > 0.0:
+            img_url = None
+            try:
+                img_url = sub.image.url if sub.image else None
+            except Exception:
+                img_url = None
+            scored_cats.append((score, 0, sub.id, {
+                'type': 'subcategory',
+                'id': sub.id,
+                'title': sub.subcategory,
+                'title_french': sub.subcategory_french,
+                'category_id': sub.category_id,
+                'image': img_url,
+            }))
+
+    scored_cats.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    total_records = len(scored_cats)
+    total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+    page_items = [entry[3] for entry in scored_cats[first_row:last_row]]
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Category and subcategory suggestions retrieved successfully',
+            'match_type': 'category_subcategory' if total_records > 0 else 'none',
+            'data': page_items,
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def web_search_results(request):
+    """
+    GET / POST /api/web_search_results/
+    Paginated product results when user clicks a suggestion (type='product'|'category'|'subcategory', id)
+    or submits a free-text search query (`search` / `q`).
+    """
+    if request.method not in ('GET', 'POST'):
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    data = _parse_json_or_params(request)
+    country_name, user_id, ip_address = _get_web_search_context(request, data)
+
+    try:
+        page_number = max(int(data.get('page_number') or data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = min(max(int(data.get('row_data') or data.get('row_size') or 20), 1), 50)
+    except (ValueError, TypeError):
+        row_size = 20
+
+    first_row = (page_number - 1) * row_size
+    last_row = page_number * row_size
+
+    item_type = str(data.get('type') or '').strip().lower()
+    item_id = data.get('id')
+    if item_id in [None, '', 'null', 'None']:
+        item_id = None
+    country_id = data.get('country_id')
+    if country_id in [None, '', 'null', 'None']:
+        country_id = None
+
+    raw_search = (
+        data.get('search')
+        or data.get('q')
+        or data.get('search_key')
+        or data.get('keyword')
+        or ''
+    )
+    search_str = re.sub(r'\s+', ' ', str(raw_search)).strip()
+    if search_str.lower() in ('null', 'none'):
+        search_str = ''
+
+    base_qs = (
+        models.ProductDetail.objects.filter(
+            status='Active',
+            is_deleted=False,
+            product_verification='Approved',
+        )
+        .exclude(category__category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort'])
+        .select_related('category', 'subcategory', 'country_of_origin')
+    )
+    if country_id is not None:
+        base_qs = base_qs.filter(available_country=country_id)
+
+    page_products = []
+    total_records = 0
+
+    if item_type == 'product' and item_id is not None:
+        clicked_prod = base_qs.filter(id=item_id).first()
+        if clicked_prod:
+            result_qs = _expand_product_with_related(base_qs, clicked_prod)
+            total_records = result_qs.count()
+            page_products = list(result_qs[first_row:last_row])
+    elif item_type == 'category' and item_id is not None:
+        result_qs = base_qs.filter(category_id=item_id).order_by('-id')
+        total_records = result_qs.count()
+        page_products = list(result_qs[first_row:last_row])
+    elif item_type == 'subcategory' and item_id is not None:
+        result_qs = base_qs.filter(subcategory_id=item_id).order_by('-id')
+        total_records = result_qs.count()
+        page_products = list(result_qs[first_row:last_row])
+    elif search_str:
+        matched_ids = smart_product_search(
+            search_str,
+            base_queryset=base_qs,
+            return_ids=True,
+        )
+        if not matched_ids:
+            norm_query = _normalize_unaccent(search_str)
+            cat_ids = [
+                c.id for c in models.CategoryDetail.objects.filter(status='Active')
+                if max(_fuzzy_tag_score(norm_query, c.category), _fuzzy_tag_score(norm_query, c.category_french)) > 0.0
+            ]
+            sub_ids = [
+                s.id for s in models.SubCategoryDetail.objects.filter(status='Active')
+                if max(_fuzzy_tag_score(norm_query, s.subcategory), _fuzzy_tag_score(norm_query, s.subcategory_french)) > 0.0
+            ]
+            if cat_ids or sub_ids:
+                fallback_qs = base_qs.filter(Q(category_id__in=cat_ids) | Q(subcategory_id__in=sub_ids)).order_by('-id')
+                matched_ids = list(fallback_qs.values_list('id', flat=True))
+
+        total_records = len(matched_ids)
+        page_ids = matched_ids[first_row:last_row]
+        if page_ids:
+            prod_map = {p.id: p for p in base_qs.filter(id__in=page_ids)}
+            page_products = [prod_map[pid] for pid in page_ids if pid in prod_map]
+    else:
+        result_qs = base_qs.order_by('-id')
+        total_records = result_qs.count()
+        page_products = list(result_qs[first_row:last_row])
+
+    if search_str or item_id is not None:
+        track_user_activity(
+            action_type='SEARCH',
+            customer_id=user_id,
+            search_keyword=search_str or f"{item_type}:{item_id}",
+            country=country_name,
+            device_type='web',
+            ip_address=ip_address,
+            metadata={'type': item_type or 'text', 'id': item_id, 'results_count': total_records},
+        )
+
+    total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+    serialized = WebProductDataSerializer(page_products, many=True, context={'country': country_name}).data
+
+    return HttpResponse(
+        JSONRenderer().render({
+            'status': True,
+            'message': 'Search results retrieved successfully',
+            'data': serialized,
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': total_pages,
+        }),
+        content_type='application/json',
+        status=200,
+    )
+
+
+@csrf_exempt
+def web_search_by_image(request):
+    """
+    POST /api/web_search_by_image/
+    Website visual product search using CLIP + FAISS.
+    Accepts multipart/form-data with `image` file and optional
+    `currencyCode`, `countryName`, `countryCallingCode`, `country_id`, `page_number`, `row_data`.
+    """
+    if request.method != 'POST':
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'POST method required'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    data = {}
+    for k, v in request.POST.items():
+        data[k] = v
+    for k, v in request.GET.items():
+        data.setdefault(k, v)
+
+    image_file = request.FILES.get('image')
+    if not image_file:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'image file is required'}),
+            content_type='application/json',
+            status=400,
+        )
+
+    country_name, user_id, ip_address = _get_web_search_context(request, data)
+
+    try:
+        page_number = max(int(data.get('page_number') or data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+    try:
+        row_size = min(max(int(data.get('row_data') or data.get('row_size') or 20), 1), 50)
+    except (ValueError, TypeError):
+        row_size = 20
+
+    country_id = data.get('country_id')
+    if country_id in [None, '', 'null', 'None']:
+        country_id = None
+
+    try:
+        query_vector = extract_features_from_file(image_file)
+        if query_vector is None or query_vector.size == 0:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'Failed to extract image features'}),
+                content_type='application/json',
+                status=400,
+            )
+
+        query_vector = np.asarray(query_vector, dtype='float32').reshape(1, -1)
+        norm = np.linalg.norm(query_vector, axis=1, keepdims=True)
+        if norm[0][0] > 0:
+            query_vector = query_vector / norm
+
+        index, ids = get_faiss_index()
+        if index is None or ids is None:
+            return HttpResponse(
+                JSONRenderer().render({'status': False, 'message': 'FAISS index unavailable'}),
+                content_type='application/json',
+                status=500,
+            )
+
+        results = search_similar_products(query_vector=query_vector, index=index, ids=ids, top_k=50)
+        final_results = rank_products(results) if results else []
+
+        base_qs = (
+            models.ProductDetail.objects.filter(
+                status='Active',
+                is_deleted=False,
+                product_verification='Approved',
+            )
+            .exclude(category__category__in=['Univers Intime et Confort', 'Intimate Universe and Comfort'])
+            .select_related('category', 'subcategory', 'country_of_origin')
+        )
+        if country_id is not None:
+            base_qs = base_qs.filter(available_country=country_id)
+
+        similarity_map = {}
+        ordered_ids = []
+        dominant_subcategory = ''
+        is_fallback = False
+
+        if final_results:
+            for item in final_results:
+                pid = item.get('id')
+                if pid and pid not in similarity_map:
+                    similarity_map[pid] = item.get('similarity')
+                    ordered_ids.append(pid)
+
+            valid_ids = set(base_qs.filter(id__in=ordered_ids).values_list('id', flat=True))
+            ordered_ids = [pid for pid in ordered_ids if pid in valid_ids]
+
+            subcategories = [p.get('subcategory') for p in final_results if p.get('subcategory')]
+            if subcategories:
+                dominant_subcategory = Counter(subcategories).most_common(1)[0][0]
+
+        if not ordered_ids:
+            is_fallback = True
+            ordered_ids = list(base_qs.order_by('-id').values_list('id', flat=True)[:20])
+
+        total_records = len(ordered_ids)
+        total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+        first_row = (page_number - 1) * row_size
+        last_row = page_number * row_size
+        page_ids = ordered_ids[first_row:last_row]
+
+        prod_map = {p.id: p for p in base_qs.filter(id__in=page_ids)} if page_ids else {}
+        page_products = [prod_map[pid] for pid in page_ids if pid in prod_map]
+
+        serialized = WebProductDataSerializer(page_products, many=True, context={'country': country_name}).data
+        for item_dict in serialized:
+            pid = item_dict.get('id')
+            if pid in similarity_map:
+                item_dict['similarity'] = round(float(similarity_map[pid]), 4)
+
+        top_sim = max(similarity_map.values()) if similarity_map else 0.0
+        track_user_activity(
+            action_type='SEARCH',
+            customer_id=user_id,
+            search_keyword=dominant_subcategory or 'image_search',
+            country=country_name,
+            device_type='web',
+            ip_address=ip_address,
+            metadata={
+                'search_type': 'image',
+                'predicted_subcategory': dominant_subcategory,
+                'top_similarity': round(float(top_sim), 4),
+                'results_count': total_records,
+                'is_fallback': is_fallback,
+            },
+        )
+
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Image search results retrieved successfully',
+                'predicted_subcategory': dominant_subcategory,
+                'is_fallback': is_fallback,
+                'data': serialized,
+                'total_records': total_records,
+                'current_page': page_number,
+                'total_pages': total_pages,
+            }),
+            content_type='application/json',
+            status=200,
+        )
+    except Exception as exc:
+        logger.exception("web_search_by_image error: %s", exc)
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': str(exc)}),
+            content_type='application/json',
+            status=500,
+        )

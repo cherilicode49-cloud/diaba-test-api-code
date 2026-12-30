@@ -1318,4 +1318,284 @@ def chat_agent_activity_list(request):
     )
 
 
+def _get_or_create_web_customer_room(customer):
+    """Get or create ChatRoom (`room_<customer_id>`) and auto-assign an active agent if unassigned."""
+    room_name = f"room_{customer.id}"
+    room_obj = models.ChatRoom.objects.filter(room=room_name).select_related('chat_agent').first()
+    if room_obj:
+        return room_obj, False
+
+    agent_id = None
+    all_agents = models.ChatAgentDetail.objects.filter(status="Active")
+    for ag in all_agents:
+        if not models.ChatRoom.objects.filter(chat_agent=ag.id).exists():
+            agent_id = ag.id
+            break
+    if agent_id is None:
+        least_busy = (
+            models.ChatAgentDetail.objects.filter(status="Active")
+            .annotate(assigned_rooms=Count('chatroom', filter=Q(chatroom__status="Active")))
+            .order_by('assigned_rooms')
+            .first()
+        )
+        if least_busy:
+            agent_id = least_busy.id
+
+    room_obj = models.ChatRoom.objects.create(
+        user_id=customer.id,
+        chat_agent_id=agent_id,
+        room=room_name,
+        status="Active",
+    )
+    return room_obj, True
+
+
+@csrf_exempt
+def web_chat_room(request):
+    """
+    GET / POST /api/web_chat_room/
+    Strictly requires Authorization: Bearer <access_token>.
+    Returns (or initializes) the web customer's chat room (`room_<customer_id>`) and assigned agent info.
+    """
+    if request.method not in ["GET", "POST"]:
+        return JsonResponse({'status': False, 'message': 'Method not allowed'}, status=405)
+
+    from diabaApp.auth_helper import strict_customer_token_required
+
+    @strict_customer_token_required
+    def _inner(req):
+        customer = req.customer
+        room_obj, created = _get_or_create_web_customer_room(customer)
+        agent = room_obj.chat_agent
+        unseen_count = models.ChatConversion.objects.filter(
+            room=room_obj, status="Unseen"
+        ).exclude(send_by__in=["User", "user", "Customer", "customer"]).count()
+
+        res = {
+            'status': True,
+            'message': 'Chat room ready',
+            'data': {
+                'id': room_obj.id,
+                'room': room_obj.room,
+                'user_id': customer.id,
+                'is_resolved': bool(room_obj.is_resolved),
+                'status': room_obj.status,
+                'unseen_count': unseen_count,
+                'created': created,
+                'agent': {
+                    'id': agent.id,
+                    'name': agent.name,
+                    'email': agent.email,
+                    'mobileNumber': agent.mobileNumber,
+                } if agent else None,
+            },
+        }
+        return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
+
+    return _inner(request)
+
+
+@csrf_exempt
+def web_chat_history(request):
+    """
+    GET / POST /api/web_chat_history/
+    Strictly requires Authorization: Bearer <access_token>.
+    Returns paginated chat history for the authenticated web customer and marks unseen agent/admin messages as Seen.
+    """
+    if request.method not in ["GET", "POST"]:
+        return JsonResponse({'status': False, 'message': 'Method not allowed'}, status=405)
+
+    from diabaApp.auth_helper import strict_customer_token_required
+
+    @strict_customer_token_required
+    def _inner(req):
+        data = _extract_chat_agent_params(req)
+        try:
+            page_number = max(int(data.get('page_number') or 1), 1)
+        except (ValueError, TypeError):
+            page_number = 1
+        try:
+            row_size = max(int(data.get('row_data') or 20), 1)
+        except (ValueError, TypeError):
+            row_size = 20
+
+        customer = req.customer
+        room_name = f"room_{customer.id}"
+        messages_qs = models.ChatConversion.objects.filter(room__room=room_name).order_by("-create_at", "-id")
+        total_records = messages_qs.count()
+        first_row = (page_number - 1) * row_size
+        last_row = first_row + row_size
+
+        messages_serializer = ChatConversionSerializer(
+            messages_qs[first_row:last_row],
+            many=True,
+            context={'user_type': 'User', 'user_id': customer.id},
+        ).data
+
+        models.ChatConversion.objects.filter(
+            room__room=room_name, status="Unseen"
+        ).exclude(send_by__in=["User", "user", "Customer", "customer"]).update(status="Seen")
+
+        res = {
+            'status': True,
+            'room': room_name,
+            'chat_data': messages_serializer,
+            'total_records': total_records,
+            'current_page': page_number,
+            'total_pages': int(math.ceil(total_records / row_size)) if total_records > 0 else 1,
+        }
+        return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
+
+    return _inner(request)
+
+
+@csrf_exempt
+def web_chat_send_message(request):
+    """
+    POST /api/web_chat_send_message/
+    Strictly requires Authorization: Bearer <access_token>.
+    Sends a text, file, or product message as the logged-in web customer.
+    """
+    if request.method != "POST":
+        return JsonResponse({'status': False, 'message': 'Method not allowed'}, status=405)
+
+    from diabaApp.auth_helper import strict_customer_token_required
+
+    @strict_customer_token_required
+    def _inner(req):
+        customer = req.customer
+        data = _extract_chat_agent_params(req)
+        message = data.get('message')
+        message_french = data.get('message_french')
+        message_type = data.get('message_type') or 'text'
+        file = req.FILES.get('file') or data.get('file')
+        file_type = data.get('file_type')
+        product_id = data.get('product_id')
+
+        if message in [None, '', 'null'] and file in [None, '', 'null'] and product_id in [None, '', 'null']:
+            return JsonResponse({'status': False, 'message': 'message, file, or product_id is required'}, status=400)
+
+        if isinstance(file, str):
+            if file.startswith("https://diaba-live.s3.amazonaws.com/"):
+                file = file.replace("https://diaba-live.s3.amazonaws.com/", "", 1)
+            if file.startswith("/media/"):
+                file = file.replace("/media/", "", 1)
+
+        room_obj, _ = _get_or_create_web_customer_room(customer)
+        room_obj.updated_at = datetime.now()
+        if message_type != "resolved":
+            room_obj.is_resolved = False
+        room_obj.save()
+
+        chat_msg = models.ChatConversion.objects.create(
+            user_id=customer.id,
+            chat_agent_id=room_obj.chat_agent_id,
+            room_id=room_obj.id,
+            send_by="User",
+            message=None if message in [None, '', 'null'] else str(message),
+            message_french=None if message_french in [None, '', 'null'] else str(message_french),
+            message_type=message_type,
+            file=None if file in [None, '', 'null'] else file,
+            file_type=None if file_type in [None, '', 'null'] else file_type,
+            product_id=int(product_id) if product_id not in [None, '', 'null'] else None,
+            status="Unseen",
+            create_at=timezone.now(),
+        )
+
+        serialized = ChatConversionSerializer(chat_msg, context={'user_type': 'User', 'user_id': customer.id}).data
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Message sent successfully',
+                'room': room_obj.room,
+                'data': serialized,
+            }),
+            content_type='application/json',
+            status=201,
+        )
+
+    return _inner(request)
+
+
+@csrf_exempt
+def web_chat_delete_message(request):
+    """
+    POST /api/web_chat_delete_message/
+    Strictly requires Authorization: Bearer <access_token>.
+    Soft-deletes a message sent by the logged-in web customer within 24 hours.
+    """
+    if request.method != "POST":
+        return JsonResponse({'status': False, 'message': 'Method not allowed'}, status=405)
+
+    from diabaApp.auth_helper import strict_customer_token_required
+
+    @strict_customer_token_required
+    def _inner(req):
+        customer = req.customer
+        data = _extract_chat_agent_params(req)
+        message_id = data.get('message_id') or data.get('id') or data.get('conversation_id')
+        if not message_id:
+            return JsonResponse({'status': False, 'message': 'message_id is required'}, status=400)
+
+        msg = models.ChatConversion.objects.filter(id=message_id).first()
+        if not msg:
+            return JsonResponse({'status': False, 'message': 'Message not found'}, status=404)
+        if msg.is_deleted:
+            return JsonResponse({'status': False, 'message': 'Message is already deleted'}, status=400)
+        if str(msg.send_by or '').lower() not in ['user', 'customer'] or str(msg.user_id) != str(customer.id):
+            return JsonResponse({'status': False, 'message': 'You can only delete your own messages.'}, status=403)
+        if msg.create_at and (timezone.now() - msg.create_at).total_seconds() > 24 * 3600:
+            return JsonResponse({'status': False, 'message': 'Message cannot be deleted after 24 hours.'}, status=400)
+
+        msg.is_deleted = True
+        msg.deleted_at = timezone.now()
+        msg.deleted_by = 'User'
+        msg.save(update_fields=['is_deleted', 'deleted_at', 'deleted_by'])
+
+        return HttpResponse(
+            JSONRenderer().render({
+                'status': True,
+                'message': 'Message deleted successfully',
+                'data': {
+                    'id': msg.id,
+                    'room': msg.room.room if msg.room else None,
+                    'is_deleted': True,
+                    'deleted_at': msg.deleted_at.strftime('%Y-%m-%d %H:%M:%S'),
+                    'deleted_by': msg.deleted_by,
+                },
+            }),
+            content_type='application/json',
+            status=200,
+        )
+
+    return _inner(request)
+
+
+@csrf_exempt
+def web_chat_unseen_count(request):
+    """
+    GET / POST /api/web_chat_unseen_count/
+    Strictly requires Authorization: Bearer <access_token>.
+    Returns unseen message count for the logged-in web customer.
+    """
+    if request.method not in ["GET", "POST"]:
+        return JsonResponse({'status': False, 'message': 'Method not allowed'}, status=405)
+
+    from diabaApp.auth_helper import strict_customer_token_required
+
+    @strict_customer_token_required
+    def _inner(req):
+        customer = req.customer
+        unseen = models.ChatConversion.objects.filter(
+            user=customer.id, status="Unseen"
+        ).exclude(send_by__in=["User", "user", "Customer", "customer"]).count()
+        return HttpResponse(
+            JSONRenderer().render({'status': True, 'message_count': unseen}),
+            content_type='application/json',
+            status=200,
+        )
+
+    return _inner(request)
+
+
 

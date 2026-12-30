@@ -309,8 +309,29 @@ def web_product_inquiry_create(request):
         payment_ref = data_dict.get("payment_reference")
         raw_currency = data_dict.get("currency") or data_dict.get("currency_code") or data_dict.get("currency_name")
         if not raw_currency and isinstance(product_data, list) and len(product_data) > 0:
-            raw_currency = product_data[0].get("currency") or product_data[0].get("currency_code")
-        currency = (raw_currency or configured_currency or "XOF").upper().strip()
+            raw_currency = (
+                product_data[0].get("currency")
+                or product_data[0].get("currency_code")
+                or product_data[0].get("currency_name")
+            )
+        currency_norm = (raw_currency or configured_currency or "XOF").upper().strip()
+        currency_aliases = {
+            "US DOLLAR": "USD",
+            "US DOLLARS": "USD",
+            "DOLLAR": "USD",
+            "DOLLARS": "USD",
+            "$": "USD",
+            "CFA": "XOF",
+            "FCFA": "XOF",
+            "CFA FRANC": "XOF",
+            "WEST AFRICAN CFA FRANC": "XOF",
+            "CENTRAL AFRICAN CFA FRANC": "XAF",
+            "CONGOLESE FRANC": "CDF",
+            "GUINEAN FRANC": "GNF",
+            "EURO": "EUR",
+            "€": "EUR",
+        }
+        currency = currency_aliases.get(currency_norm, currency_norm)
 
         if is_free_inquiry:
             payment_type = "Free"
@@ -348,12 +369,26 @@ def web_product_inquiry_create(request):
                         content_type='application/json',
                         status=406,
                     )
+                desc_val = (
+                    product.get("description")
+                    or product.get("product_description")
+                    or product.get("desc")
+                    or product.get("details")
+                    or product.get("note")
+                    or product.get("message")
+                    or data_dict.get("description")
+                    or data_dict.get("product_description")
+                    or data_dict.get("desc")
+                    or data_dict.get("details")
+                    or data_dict.get("note")
+                    or data_dict.get("message")
+                )
                 product_inquiry = models.ProductInquiry.objects.create(
                     transaction_id=payment_transaction.id,
                     customer_id=customer_id,
                     inquiry_code=inquiry_code,
                     product_name=product.get("product_name"),
-                    description=product.get("description"),
+                    description=desc_val,
                     quantity=qty,
                     created_at=timezone.now(),
                 )
@@ -377,7 +412,13 @@ def web_product_inquiry_create(request):
                     )
                 )
                 for image in images:
-                    models.ProductInquiryImages.objects.create(inquiry=product_inquiry, image=image)
+                    if not image:
+                        continue
+                    try:
+                        with transaction.atomic():
+                            models.ProductInquiryImages.objects.create(inquiry=product_inquiry, image=image)
+                    except Exception as img_err:
+                        print(f"Skipping inquiry image upload due to error: {img_err}")
 
             wallet_credit_info = None
             if not is_free_inquiry:

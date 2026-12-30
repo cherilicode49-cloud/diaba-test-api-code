@@ -37,6 +37,7 @@ from diabaApp.apis.activity_views import *
 from diabaApp.apis.wallet_views import *
 from diabaApp.apis.web_home_views import *
 from diabaApp.apis.home_views import *
+from diabaApp.apis.contactus_views import *
 from diabaApp.apis.third_party_product_views import fetch_third_party_products, compare_product_flow, import_yuwi_go_products, sync_third_party_products
 from diabaApp.swagger import swagger_ui_html, redoc_ui_html, openapi_schema_json, openapi_schema_refresh
 from diabaApp.auth_helper import token_refresh_api
@@ -55,9 +56,11 @@ urlpatterns = [
     path('api/web_verify_otp/', web_verify_otp, name='web_verify_otp'),
     path('api/web_token_refresh/', token_refresh_api, name='web_token_refresh'),
     path('api/web_profile/', web_profile, name='web_profile'),
+    path('api/web_profile_update/', web_profile_update, name='web_profile_update'),
     path('api/web_logout/', web_logout, name='web_logout'),
     path('api/web_product_inquiry_create/', web_product_inquiry_create, name='web_product_inquiry_create'),
     path('api/web_customer_inquiry_list/', web_customer_inquiry_list, name='web_customer_inquiry_list'),
+    path('api/web_customer_order_list/', web_customer_order_list, name='web_customer_order_list'),
     path('api/web_container_request_create/', web_container_request_create, name='web_container_request_create'),
     path('api/web_customer_container_request_list/', web_customer_container_request_list, name='web_customer_container_request_list'),
     path('api/web_wishlist_toggle/', web_wishlist_toggle, name='web_wishlist_toggle'),
@@ -112,8 +115,15 @@ urlpatterns = [
     path('api/all_category_list/',all_category_list, name='all_category_list'),  #done
     path('api/web_category_list/', web_category_list, name='web_category_list'),
     path('api/web_subcategory_list/', web_subcategory_list, name='web_subcategory_list'),
+    path('api/categories/ref/<str:category_refcode>/', web_category_detail_by_refcode, name='web_category_detail_by_refcode'),
+    path('api/categories/ref/<str:category_refcode>/<str:subcategory_refcode>/', web_subcategory_detail_by_refcode, name='web_subcategory_detail_by_refcode'),
+    path('api/subcategories/ref/<str:subcategory_refcode>/', web_subcategory_only_by_refcode, name='web_subcategory_only_by_refcode'),
     path('api/web_product_list/', web_product_list, name='web_product_list'),
     path('api/web_product_detail/', web_product_detail, name='web_product_detail'),
+    path('api/products/ref/<str:product_ref>/', web_product_detail_by_ref, name='web_product_detail_by_ref'),
+    path('api/web_search_suggestions/', web_search_suggestions, name='web_search_suggestions'),
+    path('api/web_search_results/', web_search_results, name='web_search_results'),
+    path('api/web_search_by_image/', web_search_by_image, name='web_search_by_image'),
     path('api/web_payment_partner_banners/', web_payment_partner_banners, name='web_payment_partner_banners'),
     path('api/web_recent_products/', web_recent_products, name='web_recent_products'),
     path('api/web_new_arrivals/', web_new_arrivals, name='web_new_arrivals'),
@@ -245,6 +255,12 @@ urlpatterns = [
     path('api/calculate_wallet_redemption', calculate_wallet_redemption),
     path('api/admin_customer_wallet_list/', admin_customer_wallet_list, name='admin_customer_wallet_list'),
     path('api/admin_customer_wallet_list', admin_customer_wallet_list),
+    ### Web Wallet (JWT-authenticated)
+    path('api/web_wallet_balance/', web_wallet_balance, name='web_wallet_balance'),
+    path('api/web_eligible_inquiries_for_wallet/', web_eligible_inquiries_for_wallet, name='web_eligible_inquiries_for_wallet'),
+    path('api/web_transfer_inquiry_to_wallet/', web_transfer_inquiry_to_wallet, name='web_transfer_inquiry_to_wallet'),
+    path('api/web_wallet_transaction_history/', web_wallet_transaction_history, name='web_wallet_transaction_history'),
+    path('api/web_calculate_wallet_redemption/', web_calculate_wallet_redemption, name='web_calculate_wallet_redemption'),
 
 
     path('api/cash_status_update/',cash_status_update, name='cash_status_update'), #done
@@ -284,6 +300,11 @@ urlpatterns = [
     path('api/agent_chat_room_list/',agent_chat_room_list, name='agent_chat_room_list'), #done
     path('api/chat_room_update/',chat_room_update, name='chat_room_update'), #done
     path('api/user_new_message_count/',user_new_message_count, name='user_new_message_count'), #done
+    path('api/web_chat_room/', web_chat_room, name='web_chat_room'),
+    path('api/web_chat_history/', web_chat_history, name='web_chat_history'),
+    path('api/web_chat_send_message/', web_chat_send_message, name='web_chat_send_message'),
+    path('api/web_chat_delete_message/', web_chat_delete_message, name='web_chat_delete_message'),
+    path('api/web_chat_unseen_count/', web_chat_unseen_count, name='web_chat_unseen_count'),
 
 
     path('api/daily_price_update/',daily_price_update, name='daily_price_update'), #done
@@ -446,6 +467,10 @@ urlpatterns = [
     path('api/promocode_create/',promocode_create, name='promocode_create'), #done
     path('api/all_promocode_list/',all_promocode_list, name='all_promocode_list'), #done
     path('api/promocode_list/',promocode_list, name='promocode_list'), #done
+    path('api/web_promocode_list/', web_promocode_list, name='web_promocode_list'),
+    path('api/web_contactus_create/', web_contactus_create, name='web_contactus_create'),
+    path('api/web_contactus_list/', web_contactus_list, name='web_contactus_list'),
+    path('api/web_contactus_status_update/', web_contactus_status_update, name='web_contactus_status_update'),
     
     path('api/promocode_list_influencer/',promocode_list_influencer, name='promocode_list_influencer'), #done
     path('api/promocode_status_update/',promocode_status_update, name='promocode_status_update'), #done

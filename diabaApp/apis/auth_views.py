@@ -1209,6 +1209,95 @@ def web_profile(request):
 
 
 @csrf_exempt
+def web_profile_update(request):
+    """
+    POST / PUT / PATCH /api/web_profile_update/
+    Strictly requires Authorization: Bearer <access_token> and updates the logged-in customer profile.
+    """
+    if request.method not in ("POST", "PUT", "PATCH"):
+        return JsonResponse({'status': False, 'message': 'POST, PUT, or PATCH method required'}, status=405)
+
+    from diabaApp.auth_helper import strict_customer_token_required
+
+    @strict_customer_token_required
+    def _inner(req):
+        data = {}
+        if req.body:
+            try:
+                parsed = JSONParser().parse(io.BytesIO(req.body))
+                if isinstance(parsed, dict):
+                    data.update(parsed)
+            except Exception:
+                pass
+        if not data and req.POST:
+            data = req.POST.dict()
+
+        customer = req.customer
+        updated_fields = []
+
+        def _clean(val):
+            if val in [None, 'null', 'None', 'undefined']:
+                return None
+            return str(val).strip()
+
+        if 'name' in data:
+            val = _clean(data.get('name'))
+            if val is not None:
+                customer.name = val
+                updated_fields.append('name')
+
+        if 'gender' in data:
+            val = _clean(data.get('gender'))
+            if val is not None:
+                customer.gender = val
+                updated_fields.append('gender')
+
+        if 'country' in data:
+            val = _clean(data.get('country'))
+            if val is not None:
+                customer.country = val
+                updated_fields.append('country')
+
+        if 'countryCode' in data:
+            val = _clean(data.get('countryCode'))
+            if val is not None:
+                customer.countryCode = val
+                updated_fields.append('countryCode')
+
+        if 'email' in data:
+            val = _clean(data.get('email'))
+            if val is not None:
+                if val and models.CustomerDetail.objects.filter(
+                    email__iexact=val, is_deleted=False
+                ).exclude(id=customer.id).exists():
+                    return JsonResponse({'status': False, 'message': 'Email is already in use by another account.'}, status=409)
+                customer.email = val
+                updated_fields.append('email')
+
+        if 'mobileNumber' in data:
+            val = _clean(data.get('mobileNumber'))
+            if val is not None:
+                if val and models.CustomerDetail.objects.filter(
+                    mobileNumber=val, is_deleted=False
+                ).exclude(id=customer.id).exists():
+                    return JsonResponse({'status': False, 'message': 'Mobile number is already in use by another account.'}, status=409)
+                customer.mobileNumber = val
+                updated_fields.append('mobileNumber')
+
+        if updated_fields:
+            customer.save(update_fields=list(dict.fromkeys(updated_fields)))
+
+        serializer = CustomerDetailSerializer(customer).data
+        return HttpResponse(JSONRenderer().render({
+            'status': True,
+            'message': 'Profile updated successfully.',
+            'data': serializer,
+        }), content_type='application/json', status=200)
+
+    return _inner(request)
+
+
+@csrf_exempt
 def web_logout(request):
     """
     POST /api/web_logout/

@@ -1,7 +1,7 @@
 import io
 import random
 from django.core.cache import cache
-from django.db.models import Q
+from django.db.models import Count, Q
 from django.http import HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from rest_framework.parsers import JSONParser
@@ -12,8 +12,8 @@ from diabaApp.serializer import (
     BannerContentSerializer,
     CategoryDetailSerializer,
     IntroBannerSerializer,
-    ProductDataSerializer,
     RecentlyViewProductSerializer,
+    WebProductDataSerializer,
 )
 from diabaApp.utils import resolve_customer_country
 
@@ -92,34 +92,64 @@ def app_home_banners(request):
         language = None
 
     cache_key = f"app_home_banners_{banner_for}_{language or 'all'}"
-    cached_payload = cache.get(cache_key)
-    if cached_payload is not None:
-        return HttpResponse(
-            JSONRenderer().render(cached_payload),
-            content_type='application/json',
-            status=200,
+    res = cache.get(cache_key)
+    if res is None:
+        banner_qs = models.BannerContent.objects.filter(
+            status='active',
+            banner_for=banner_for,
+        ).exclude(banner_type='inquiry').order_by('id')
+        if language:
+            banner_qs = banner_qs.filter(language=language)
+
+        banners_data = BannerContentSerializer(banner_qs, many=True).data
+        intro_banners_data = IntroBannerSerializer(
+            models.IntroBanner.objects.all().order_by('id'), many=True
+        ).data
+        inquiry_banner_payload = _get_inquiry_banner_payload(banner_for=banner_for, language=language)
+
+        res = {
+            'status': True,
+            'banners': banners_data,
+            'intro_banners': intro_banners_data,
+            'inquiry_banner': inquiry_banner_payload,
+        }
+        cache.set(cache_key, res, 300)
+    else:
+        res = dict(res)
+
+    currency_code = _clean_optional_value(params.get('currencyCode') or params.get('currency'))
+    country_calling_code = _clean_optional_value(params.get('countryCallingCode'))
+    user_id = _clean_optional_value(params.get('user_id') or params.get('customer_id'))
+    country_name = _clean_optional_value(params.get('countryName') or params.get('country')) or 'Egypt'
+    ip_address = _clean_optional_value(params.get('ip_address')) or request.META.get('REMOTE_ADDR')
+
+    country = resolve_customer_country(
+        currency_code=currency_code,
+        country_calling_code=country_calling_code,
+        user_id=user_id,
+        country=country_name,
+        ip_address=ip_address,
+        default_country='Egypt',
+    )
+    country_id = _clean_optional_value(params.get('country_id'))
+    rand_qs = (
+        models.ProductDetail.objects.filter(
+            status='Active',
+            is_deleted=False,
+            product_verification='Approved',
         )
+        .exclude(category__category__in=RESTRICTED_CATEGORIES)
+        .select_related('category', 'subcategory', 'country_of_origin')
+    )
+    if country_id is not None:
+        rand_qs = rand_qs.filter(available_country=country_id)
 
-    banner_qs = models.BannerContent.objects.filter(
-        status='active',
-        banner_for=banner_for,
-    ).exclude(banner_type='inquiry').order_by('id')
-    if language:
-        banner_qs = banner_qs.filter(language=language)
+    candidate_ids = list(rand_qs.values_list('id', flat=True))
+    chosen_ids = random.sample(candidate_ids, min(5, len(candidate_ids))) if candidate_ids else []
+    random_products = list(rand_qs.filter(id__in=chosen_ids)) if chosen_ids else []
+    res['country'] = country
+    res['products'] = WebProductDataSerializer(random_products, many=True, context={'country': country}).data
 
-    banners_data = BannerContentSerializer(banner_qs, many=True).data
-    intro_banners_data = IntroBannerSerializer(
-        models.IntroBanner.objects.all().order_by('id'), many=True
-    ).data
-    inquiry_banner_payload = _get_inquiry_banner_payload(banner_for=banner_for, language=language)
-
-    res = {
-        'status': True,
-        'banners': banners_data,
-        'intro_banners': intro_banners_data,
-        'inquiry_banner': inquiry_banner_payload,
-    }
-    cache.set(cache_key, res, 300)
     return HttpResponse(
         JSONRenderer().render(res),
         content_type='application/json',
@@ -186,10 +216,13 @@ def app_home_feed(request):
     active_category_qs = models.CategoryDetail.objects.filter(status='Active').exclude(
         category__in=RESTRICTED_CATEGORIES
     )
+    cat_product_limit = 12
     eligible_category_ids = list(
         base_product_qs.filter(category__in=active_category_qs)
+        .values('category_id')
+        .annotate(prod_count=Count('id'))
+        .filter(prod_count__gte=cat_product_limit)
         .values_list('category_id', flat=True)
-        .distinct()
     )
 
     # 1. Featured Category (Step 2)
@@ -225,12 +258,12 @@ def app_home_feed(request):
     if featured_category_obj is not None:
         excluded_cat_ids.append(featured_category_obj.id)
         featured_products = list(
-            base_product_qs.filter(category=featured_category_obj).order_by('-id')[:10]
+            base_product_qs.filter(category=featured_category_obj).order_by('-id')[:cat_product_limit]
         )
         featured_category_payload = {
             'source': featured_source,
             'category': CategoryDetailSerializer(featured_category_obj).data,
-            'products': ProductDataSerializer(
+            'products': WebProductDataSerializer(
                 featured_products, many=True, context={'country': country}
             ).data,
         }
@@ -242,11 +275,11 @@ def app_home_feed(request):
 
     # 3. New Arrival Product List (Step 4)
     new_arrivals_qs = list(base_product_qs.order_by('-id')[:10])
-    new_arrivals_data = ProductDataSerializer(
+    new_arrivals_data = WebProductDataSerializer(
         new_arrivals_qs, many=True, context={'country': country}
     ).data
 
-    # 4. 3 Random Categories with max 10 products each, excluding Step 2 category (Step 5)
+    # 4. 3 Random Categories with 12 products each, excluding Step 2 category (Step 5)
     remaining_cat_ids = [cid for cid in eligible_category_ids if cid not in excluded_cat_ids]
     chosen_cat_ids = random.sample(remaining_cat_ids, min(3, len(remaining_cat_ids)))
     chosen_cats_map = {
@@ -258,10 +291,12 @@ def app_home_feed(request):
         cat_obj = chosen_cats_map.get(cid)
         if not cat_obj:
             continue
-        cat_products = list(base_product_qs.filter(category=cat_obj).order_by('?')[:10])
+        cat_products = list(base_product_qs.filter(category=cat_obj).order_by('?')[:cat_product_limit])
+        if len(cat_products) < cat_product_limit:
+            continue
         random_categories_payload.append({
             'category': CategoryDetailSerializer(cat_obj).data,
-            'products': ProductDataSerializer(
+            'products': WebProductDataSerializer(
                 cat_products, many=True, context={'country': country}
             ).data,
         })
@@ -279,19 +314,19 @@ def app_home_feed(request):
 
         recent_rows = recent_qs.select_related(
             'product', 'product__category', 'product__subcategory', 'product__country_of_origin'
-        ).order_by('-id')[:30]
+        ).order_by('-id')[:40]
 
         seen_product_ids = set()
-        deduped_recent = []
+        deduped_recent_products = []
         for row in recent_rows:
-            if row.product_id and row.product_id not in seen_product_ids:
+            if row.product_id and row.product and row.product_id not in seen_product_ids:
                 seen_product_ids.add(row.product_id)
-                deduped_recent.append(row)
-                if len(deduped_recent) >= 10:
+                deduped_recent_products.append(row.product)
+                if len(deduped_recent_products) >= 12:
                     break
 
-        recently_viewed_data = RecentlyViewProductSerializer(
-            deduped_recent, many=True, context={'country': country}
+        recently_viewed_data = WebProductDataSerializer(
+            deduped_recent_products, many=True, context={'country': country}
         ).data
 
     res = {

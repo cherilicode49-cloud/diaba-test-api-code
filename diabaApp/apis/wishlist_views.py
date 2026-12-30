@@ -439,10 +439,18 @@ def web_cart_add(request):
                 status=404,
             )
 
-        if variant_id in ['', 'null']:
+        if variant_id in ['', 'null', 'None', 0, '0']:
             variant_id = None
         if variant_id is not None:
-            if not models.ProductModelVariant.objects.filter(id=variant_id, product_id=prod_obj.id, is_deleted=False).exists():
+            try:
+                variant_id = int(variant_id)
+            except (ValueError, TypeError):
+                pass
+            if not models.ProductModelVariant.objects.filter(
+                Q(product_id=prod_obj.id) | Q(model__product_id=prod_obj.id),
+                id=variant_id,
+                is_deleted=False,
+            ).exists():
                 return HttpResponse(
                     JSONRenderer().render({'status': False, 'message': 'Variant not found for this product.'}),
                     content_type='application/json',
@@ -456,10 +464,8 @@ def web_cart_add(request):
         ).first()
 
         if existing:
-            existing.quantity = int(existing.quantity or 0) + qty
-            if item.get('shipping_via'):
-                existing.shipping_via = shipping_via
-            existing.save()
+            existing.quantity = qty
+            existing.save(update_fields=['quantity'])
             last_cart_obj = existing
             action_meta = 'update_qty'
         else:
@@ -482,7 +488,7 @@ def web_cart_add(request):
             metadata={
                 'variant_id': variant_id,
                 'quantity': last_cart_obj.quantity,
-                'shipping_via': shipping_via,
+                'shipping_via': last_cart_obj.shipping_via,
                 'action': action_meta,
                 'source': 'web',
             },
@@ -665,8 +671,8 @@ def web_cart_remove(request):
 def web_cart_list(request):
     """
     GET / POST /api/web_cart_list/
-    JWT-authenticated web endpoint returning the logged-in customer's cart items
-    with localized prices, quantity-wise tier pricing, line totals, and subtotal.
+    JWT-authenticated web endpoint returning the exact same cart calculation
+    and response fields as customer_wishlist_cart_list (flag='cart').
     """
     if request.method not in ('GET', 'POST'):
         return HttpResponse(
@@ -676,58 +682,44 @@ def web_cart_list(request):
         )
 
     params = _extract_web_wishlist_params(request)
-    currency_code = params.get('currencyCode') or params.get('currency')
-    country_calling_code = params.get('countryCallingCode')
-    country_param = params.get('countryName') or params.get('country')
-    ip_address = params.get('ip_address') or request.META.get('REMOTE_ADDR')
+    params['customer'] = request.customer.id
+    params['flag'] = 'cart'
+    if not params.get('country') and params.get('countryName'):
+        params['country'] = params.get('countryName')
+    if not params.get('ip_address'):
+        params['ip_address'] = request.META.get('REMOTE_ADDR')
 
-    country_name = resolve_customer_country(
-        currency_code=currency_code,
-        country_calling_code=country_calling_code,
-        country=country_param,
-        ip_address=ip_address,
-        user_id=request.customer.id,
-    )
+    from diabaApp.apis.customer_views import customer_wishlist_cart_list
 
-    cart_qs = (
-        models.CartDetail.objects.filter(
-            customer_id=request.customer.id,
-            product__isnull=False,
-            product__is_deleted=False,
-        )
-        .select_related('product', 'variant', 'variant__model')
-        .order_by('-id')
-    )
-    cart_items = list(cart_qs)
-    serialized = CartDetailSerializer(cart_items, many=True, context={'country': country_name}).data
+    orig_method = request.method
+    orig_body = getattr(request, '_body', None)
+    try:
+        request.method = 'POST'
+        request._body = json.dumps(params).encode('utf-8')
+        resp = customer_wishlist_cart_list(request)
+    finally:
+        request.method = orig_method
+        if orig_body is not None:
+            request._body = orig_body
 
-    from diabaApp.apis.customer_views import _apply_cart_tier_price
-    subtotal = 0.0
-    total_quantity = 0
-    currency_symbol = '$'
-    for item_dict, cart_obj in zip(serialized, cart_items):
-        _apply_cart_tier_price(item_dict, cart_obj, country_name)
-        unit_price = float(item_dict.get('price') or 0)
-        qty = int(cart_obj.quantity or 0)
-        line_total = round(unit_price * qty, 2)
-        item_dict['line_total'] = line_total
-        subtotal += line_total
-        total_quantity += qty
-        if item_dict.get('currency'):
-            currency_symbol = item_dict['currency']
-
-    return HttpResponse(
-        JSONRenderer().render({
-            'status': True,
-            'message': 'Cart retrieved successfully.',
-            'data': serialized,
-            'subtotal': round(subtotal, 2),
-            'currency': currency_symbol,
-            'country_name': country_name,
-            'total_cart_items': len(serialized),
-            'total_quantity': total_quantity,
-        }),
-        content_type='application/json',
-        status=200,
-    )
+    try:
+        if resp.status_code == 200 and resp.content:
+            payload = json.loads(resp.content.decode('utf-8'))
+            if isinstance(payload, dict):
+                data_list = payload.get('data') if isinstance(payload.get('data'), list) else []
+                payload.setdefault('status', True)
+                payload['total_cart_items'] = len(data_list)
+                payload['total_quantity'] = sum(
+                    int(item.get('quantity') or 0)
+                    for item in data_list
+                    if isinstance(item, dict)
+                )
+                return HttpResponse(
+                    JSONRenderer().render(payload),
+                    content_type='application/json',
+                    status=200,
+                )
+    except Exception:
+        pass
+    return resp
 

@@ -19,7 +19,7 @@ sio = socketio.AsyncServer(
 active_users = {}
 
 @sio.event
-async def connect(sid, environ):
+async def connect(sid, environ, auth=None):
     print(f"Connected: {sid}")
 
     await sio.emit("connected", {

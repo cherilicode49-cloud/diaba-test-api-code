@@ -450,18 +450,25 @@ def customer_wishlist_cart_list(request):
     if request.method == 'POST':
         python_data = JSONParser().parse(io.BytesIO(request.body))
 
-        # print("python_data=-=-customer_wishlist_cart_list--->",python_data)
+        print("python_data=-=-customer_wishlist_cart_list--->",python_data)
         customer = python_data.get('customer')
         flag = python_data.get('flag')
         check_customer = models.CustomerDetail.objects.filter(id =customer).count()
 
         currencyCode = python_data.get('currencyCode',None)
-        country = python_data.get('country','Egypt')
+        country_calling_code = (
+            python_data.get('countryCallingCode')
+            or python_data.get('country_calling_code')
+            or python_data.get('countryCode')
+        )
+        req_country = python_data.get('countryName') or python_data.get('country')
+        country = req_country or 'Egypt'
         ip_address = python_data.get('ip_address')
         promocode = python_data.get('promocode')
 
         country = resolve_customer_country(
             currency_code=currencyCode,
+            country_calling_code=country_calling_code,
             user_id=customer,
             country=country,
             ip_address=ip_address,
@@ -560,7 +567,23 @@ def customer_wishlist_cart_list(request):
                 cart_data_list = []
                 product_subtotals = {}
                 
-                if not models.CountryWithCurrency.objects.filter(Q(country_calling_code = user.countryCode) | Q(country_name = user.country)).exists():
+                empty_vals = (None, '', 'null', 'None')
+                price_by = None
+                for lookup in (
+                    ('country_name__iexact', req_country),
+                    ('country_calling_code', country_calling_code),
+                    ('country_name__iexact', getattr(user, 'country', None)),
+                    ('country_calling_code', getattr(user, 'countryCode', None)),
+                    ('currency_code__iexact', currencyCode),
+                    ('country_name__iexact', country),
+                ):
+                    field, val = lookup
+                    if val not in empty_vals and str(val).strip():
+                        price_by = models.CountryWithCurrency.objects.filter(**{field: str(val).strip()}).first()
+                        if price_by:
+                            break
+
+                if not price_by:
                     country = "Egypt"
                     for product in cart_data:
                         price_by_air = 0
@@ -583,11 +606,10 @@ def customer_wishlist_cart_list(request):
                         'message_fr':'Actuellement non desservi dans votre region'
                     }                    
                     return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status=200)
-                
-                # print(user.countryCode, 'user.countryCode', user.country)
-                # price_by = models.CountryWithCurrency.objects.filter(Q(country_calling_code = user.countryCode) | Q(country_name = user.country))
-                price_by = models.CountryWithCurrency.objects.get(country_name = user.country)
-                # print(price_by)
+
+                if price_by.country_name:
+                    country = price_by.country_name
+
                 price_by_air_rate = price_by.price_by_air
                 price_by_ship_rate = price_by.price_by_ship
                 price_by_express_shipping = price_by.express_shipping
@@ -647,9 +669,6 @@ def customer_wishlist_cart_list(request):
 
 
                     if product.shipping_via == "By Ship":
-                        # print("user.countryCode---->",user.countryCode)
-                        # print("user.country---->",user.country)
-                        price_by = models.CountryWithCurrency.objects.get(country_name = user.country)
                         price_by_ship_rate = price_by.price_by_ship
                         # print(user.countryCode, user.country, 'price_by')
                         
@@ -955,6 +974,10 @@ def customer_wishlist_cart_list(request):
                         'amount_to_paid': amount_to_paid,
                         'coupon_verify':False
                     }
+
+                tax_price = round(float(amount_to_paid_with_tax) - float(amount_to_paid), 2) if is_usd_cart else round(float(amount_to_paid_with_tax) - float(amount_to_paid))
+                res['tax_price'] = tax_price
+                res['tax_price_view'] = view_fmt(tax_price)
 
                 # -------------------------------------------------------------
                 # Customer Wallet Balance & Redemption Calculation

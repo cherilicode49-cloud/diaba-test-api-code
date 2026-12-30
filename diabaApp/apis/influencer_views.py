@@ -273,6 +273,117 @@ def promocode_list(request):
     return HttpResponse(json_data, content_type= 'application/json', status=200)
 
 
+def _parse_promo_expiry(val):
+    if val in [None, '', 'null', 'None']:
+        return None
+    s = str(val).strip()
+    for fmt in ('%Y-%m-%d', '%d-%m-%Y', '%Y/%m/%d', '%d/%m/%Y'):
+        try:
+            return datetime.strptime(s[:10], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+@csrf_exempt
+def web_promocode_list(request):
+    """
+    Website active promocode listing API.
+    Endpoint: /api/web_promocode_list/
+    Supports GET and POST. Filters active, non-expired, and available promocodes.
+    """
+    if request.method not in ['GET', 'POST']:
+        return HttpResponse(
+            JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+            content_type='application/json',
+            status=405,
+        )
+
+    python_data = {}
+    if request.method == 'POST' and request.body:
+        try:
+            parsed = JSONParser().parse(io.BytesIO(request.body))
+            if isinstance(parsed, dict):
+                python_data.update(parsed)
+        except Exception:
+            pass
+        for k, v in request.POST.items():
+            python_data.setdefault(k, v)
+    for k, v in request.GET.items():
+        python_data.setdefault(k, v)
+
+    try:
+        page_number = max(int(python_data.get('page_number') or python_data.get('page') or 1), 1)
+    except (ValueError, TypeError):
+        page_number = 1
+
+    try:
+        row_size = max(int(python_data.get('row_data') or python_data.get('row_size') or python_data.get('page_size') or 20), 1)
+    except (ValueError, TypeError):
+        row_size = 20
+
+    qs = models.PromocodeDetail.objects.filter(status__iexact='Active').select_related('influencer', 'product').order_by('-id')
+
+    promocode_type = str(python_data.get('promocode_type') or '').strip()
+    if promocode_type and promocode_type.lower() != 'null':
+        qs = qs.filter(promocode_type__iexact=promocode_type)
+
+    product_id = python_data.get('product_id')
+    include_overall = str(python_data.get('include_overall') or '').strip().lower() in ['true', '1', 'yes']
+    if product_id not in [None, '', 'null', 'None']:
+        try:
+            pid = int(product_id)
+            if include_overall:
+                qs = qs.filter(Q(product_id=pid) | Q(promocode_type__iexact='Overall'))
+            else:
+                qs = qs.filter(product_id=pid)
+        except (ValueError, TypeError):
+            pass
+
+    search = str(python_data.get('search') or '').strip()
+    if search and search.lower() != 'null':
+        qs = qs.filter(
+            Q(promocode__icontains=search)
+            | Q(product__product_name__icontains=search)
+            | Q(product__product_code__icontains=search)
+        )
+
+    include_expired = str(python_data.get('include_expired') or '').strip().lower() in ['true', '1', 'yes']
+    today = datetime.now().date()
+
+    valid_promos = []
+    for promo in qs:
+        if not include_expired:
+            exp = _parse_promo_expiry(promo.expiry_date)
+            if exp is not None and exp < today:
+                continue
+        rem = promo.remaining_promocode
+        if rem not in [None, '', 'null', 'None']:
+            try:
+                if int(float(str(rem).strip())) <= 0:
+                    continue
+            except (ValueError, TypeError):
+                pass
+        valid_promos.append(promo)
+
+    total_records = len(valid_promos)
+    total_pages = int(math.ceil(total_records / row_size)) if total_records > 0 else 1
+    first_row = (page_number - 1) * row_size
+    last_row = first_row + row_size
+    page_promos = valid_promos[first_row:last_row]
+
+    serializer = PromocodeDetailSerializer(page_promos, many=True).data
+    res = {
+        'status': True,
+        'message': 'Active promocode list retrieved successfully',
+        'data': serializer,
+        'total_records': total_records,
+        'current_page': page_number,
+        'total_pages': total_pages,
+    }
+    return HttpResponse(JSONRenderer().render(res), content_type='application/json', status=200)
+
+
 @csrf_exempt
 def promocode_list_influencer(request):
     python_data = JSONParser().parse(io.BytesIO(request.body))

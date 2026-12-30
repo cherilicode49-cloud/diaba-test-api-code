@@ -140,6 +140,7 @@ class CategoryDetailSerializer(serializers.ModelSerializer):
 class SubCategoryDetailSerializer(serializers.ModelSerializer):   
     category_name = serializers.ReadOnlyField(source='category.category')
     category_id = serializers.ReadOnlyField(source='category.id')
+    category_refcode = serializers.ReadOnlyField(source='category.category_refcode')
 
     class Meta:
         model = models.SubCategoryDetail
@@ -148,7 +149,7 @@ class SubCategoryDetailSerializer(serializers.ModelSerializer):
 class SubCategoryListSerializer(serializers.ModelSerializer):   
     class Meta:
         model = models.SubCategoryDetail
-        fields = ['id', 'subcategory', 'image']
+        fields = ['id', 'subcategory', 'subcategory_refcode', 'image']
      
 
 class SuperSubCategoryDetailSerializer(serializers.ModelSerializer):   
@@ -1054,14 +1055,22 @@ class ProductDataSerializer(serializers.ModelSerializer):
 
 
 class WebProductDataSerializer(ProductDataSerializer):
-    """Website product card serializer including up to 4 product images and MOQ."""
+    """Website product card serializer including up to 4 product images, MOQ, and signed product_ref."""
     images = serializers.SerializerMethodField()
     moq = serializers.ReadOnlyField(source='min_order_quantity')
+    product_ref = serializers.SerializerMethodField()
+    category_refcode = serializers.ReadOnlyField(source='category.category_refcode')
+    subcategory_refcode = serializers.ReadOnlyField(source='subcategory.subcategory_refcode')
 
     class Meta(ProductDataSerializer.Meta):
         fields = ProductDataSerializer.Meta.fields + [
+            'product_ref', 'category_refcode', 'subcategory_refcode',
             'min_order_quantity', 'moq', 'product_image_2', 'product_image_3', 'product_image_4', 'images'
         ]
+
+    def get_product_ref(self, obj):
+        from diabaApp.services.product_ref_service import generate_product_ref
+        return generate_product_ref(obj.id)
 
     def get_images(self, obj):
         urls = []
@@ -2575,6 +2584,14 @@ class CustomerWalletSerializer(serializers.ModelSerializer):
         except Exception:
             pass
         return conversions
+
+
+class ContactUsSerializer(serializers.ModelSerializer):
+    created_at = serializers.DateTimeField(format="%Y-%m-%d %H:%M:%S", read_only=True)
+
+    class Meta:
+        model = models.ContactUs
+        fields = '__all__'
 
 
 

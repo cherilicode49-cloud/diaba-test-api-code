@@ -333,9 +333,9 @@ def web_explore_products(request):
     explore_type = str(data.get("type") or "all").strip().lower()
 
     try:
-        limit = min(max(int(data.get("limit") or data.get("row_data") or 10), 1), 30)
+        limit = min(max(int(data.get("limit") or data.get("row_data") or 12), 1), 30)
     except (ValueError, TypeError):
-        limit = 10
+        limit = 12
 
     try:
         category_limit = min(max(int(data.get("category_limit") or 6), 1), 20)
@@ -350,14 +350,22 @@ def web_explore_products(request):
     result_data = {}
 
     if explore_type in ("all", "", "category"):
+        eligible_cat_ids = list(
+            base_active_qs.values("category_id")
+            .annotate(prod_count=Count("id"))
+            .filter(category_id__isnull=False, prod_count__gte=limit)
+            .values_list("category_id", flat=True)
+        )
         categories = list(
-            models.CategoryDetail.objects.filter(status="Active")
+            models.CategoryDetail.objects.filter(id__in=eligible_cat_ids, status="Active")
             .exclude(category__in=["Univers Intime et Confort", "Intimate Universe and Comfort"])
             .order_by("id")[:category_limit]
         )
         cat_items = []
         for cat in categories:
             cat_products = list(base_active_qs.filter(category_id=cat.id).order_by("-id")[:limit])
+            if len(cat_products) < limit:
+                continue
             cat_dict = CategoryDetailSerializer(cat).data
             cat_dict["products"] = WebProductDataSerializer(
                 cat_products, many=True, context={"country": country_name}

@@ -136,3 +136,12 @@ admin.site.register(models.UserActivity)
 admin.site.register(models.AppVersionSetting)
 admin.site.register(models.CustomerWallet)
 admin.site.register(models.WalletTransaction)
+
+
+class ContactUsAdmin(admin.ModelAdmin):
+    list_display = ('id', 'name', 'phonenumber', 'email', 'status', 'created_at')
+    list_filter = ('status',)
+    search_fields = ('name', 'phonenumber', 'email', 'message')
+
+
+admin.site.register(models.ContactUs, ContactUsAdmin)
