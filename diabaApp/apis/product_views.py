@@ -8008,7 +8008,17 @@ def web_product_list(request):
         default_country='Egypt',
     )
 
-    qs = models.ProductDetail.objects.filter(status='Active', is_deleted=False)
+    qs = (
+        models.ProductDetail.objects.filter(status='Active', is_deleted=False)
+        .select_related('category', 'subcategory', 'country_of_origin')
+        .defer(
+            'product_image_1_vector', 'product_image_2_vector',
+            'product_image_3_vector', 'product_image_4_vector',
+            'product_image_5_vector', 'product_image_6_vector',
+            'product_image_7_vector', 'product_image_8_vector',
+            'description', 'description_french',
+        )
+    )
 
     def _parse_int_list(val):
         if val in [None, '', 'null']:
@@ -8318,7 +8328,18 @@ def web_product_list(request):
         page_ids = id_list[first_row:last_row]
 
         if page_ids:
-            prod_map = {p.id: p for p in models.ProductDetail.objects.filter(id__in=page_ids)}
+            prod_map = {
+                p.id: p
+                for p in models.ProductDetail.objects.filter(id__in=page_ids)
+                .select_related('category', 'subcategory', 'country_of_origin')
+                .defer(
+                    'product_image_1_vector', 'product_image_2_vector',
+                    'product_image_3_vector', 'product_image_4_vector',
+                    'product_image_5_vector', 'product_image_6_vector',
+                    'product_image_7_vector', 'product_image_8_vector',
+                    'description', 'description_french',
+                )
+            }
             page_products = [prod_map[pid] for pid in page_ids if pid in prod_map]
         else:
             page_products = []

@@ -455,7 +455,9 @@ def customer_wishlist_cart_list(request):
         flag = python_data.get('flag')
         check_customer = models.CustomerDetail.objects.filter(id =customer).count()
 
-        currencyCode = python_data.get('currencyCode',None)
+        currencyCode = python_data.get('currencyCode', None)
+        if currencyCode not in [None, '', 'null', 'None']:
+            currencyCode = str(currencyCode).strip().upper()
         country_calling_code = (
             python_data.get('countryCallingCode')
             or python_data.get('country_calling_code')
@@ -607,8 +609,16 @@ def customer_wishlist_cart_list(request):
                     }                    
                     return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status=200)
 
-                if price_by.country_name:
+                price_country = country
+                if currencyCode not in empty_vals:
+                    curr_obj = models.CountryWithCurrency.objects.filter(currency_code__iexact=currencyCode).first()
+                    if curr_obj and curr_obj.country_name:
+                        price_country = curr_obj.country_name
+                    elif currencyCode == 'USD':
+                        price_country = 'Egypt'
+                elif price_by.country_name:
                     country = price_by.country_name
+                    price_country = price_by.country_name
 
                 price_by_air_rate = price_by.price_by_air
                 price_by_ship_rate = price_by.price_by_ship
@@ -632,8 +642,8 @@ def customer_wishlist_cart_list(request):
 
                     product = models.CartDetail.objects.get(id = product.id)
 
-                    per_product_cart_serializer = CartDetailSerializer(product,context = {'country':country}).data
-                    _apply_cart_tier_price(per_product_cart_serializer, product, country)
+                    per_product_cart_serializer = CartDetailSerializer(product, context={'country': price_country}).data
+                    _apply_cart_tier_price(per_product_cart_serializer, product, price_country)
 
                     # print("per_product_cart_serializer-=-=---->",per_product_cart_serializer)
                     total_price += float(per_product_cart_serializer.get('price') or 0)
