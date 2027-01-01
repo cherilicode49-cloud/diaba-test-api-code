@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from django.template.loader import get_template
 from django.core.mail import send_mail
 from django.conf import settings
-from django.db.models import Sum, Count, F, Q
+from django.db.models import Sum, Count, F, Q, OuterRef, Exists
 import json
 from django.http import JsonResponse
 from django.db.models import Max, Min
@@ -674,7 +674,16 @@ def web_category_list(request):
     data = _parse_web_request_data(request)
     search = str(data.get('search') or '').strip()
 
-    qs = models.CategoryDetail.objects.filter(status='Active').order_by('id')
+    qs = models.CategoryDetail.objects.filter(
+        status='Active',
+        id__in=models.SubCategoryDetail.objects.filter(
+            status='Active',
+            id__in=models.ProductDetail.objects.filter(
+                status='Active',
+                is_deleted=False,
+            ).values('subcategory_id'),
+        ).values('category_id'),
+    ).order_by('id')
     if search and search.lower() != 'null':
         qs = qs.filter(Q(category__icontains=search) | Q(category_french__icontains=search))
 
@@ -742,10 +751,15 @@ def web_subcategory_list(request):
         category_obj = models.CategoryDetail.objects.filter(id=category_id).first()
 
     search = str(data.get('search') or '').strip()
+    has_active_product = models.ProductDetail.objects.filter(
+        subcategory_id=OuterRef('pk'),
+        status='Active',
+        is_deleted=False,
+    )
     qs = models.SubCategoryDetail.objects.filter(
         category_id=category_id,
         status='Active'
-    ).select_related('category').order_by('id')
+    ).filter(Exists(has_active_product)).select_related('category').order_by('id')
 
     if search and search.lower() != 'null':
         qs = qs.filter(Q(subcategory__icontains=search) | Q(subcategory_french__icontains=search))
@@ -797,10 +811,15 @@ def web_category_detail_by_refcode(request, category_refcode):
             status=404
         )
 
+    has_active_product = models.ProductDetail.objects.filter(
+        subcategory_id=OuterRef('pk'),
+        status='Active',
+        is_deleted=False,
+    )
     sub_qs = models.SubCategoryDetail.objects.filter(
         category_id=cat.id,
         status='Active'
-    ).select_related('category').order_by('id')
+    ).filter(Exists(has_active_product)).select_related('category').order_by('id')
 
     res = {
         'status': True,
