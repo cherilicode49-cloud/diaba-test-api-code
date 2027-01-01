@@ -66,14 +66,24 @@ def _resolve_checkout_port(python_data, customer_id):
 
 
 def _resolve_order_line_tier_price(variant_data, quantity, fallback_price, currency_name):
-    """If variant/product has a matching active ProductPriceTier for quantity, return converted tier unit price."""
+    """
+    Resolve unit price in the order's currency:
+    - If a matching active ProductPriceTier exists, use the tier price.
+    - Otherwise, if fallback_price is missing/<= 0, compute from variant/product price.
+    """
     try:
         product_obj = variant_data.model.product if (variant_data and variant_data.model) else None
         if not product_obj:
             return fallback_price
         unit_usd, matched_tier = get_unit_price_for_quantity(product_obj, quantity, variant=variant_data)
-        if matched_tier is None:
-            return fallback_price
+        try:
+            fb_val = float(fallback_price or 0)
+        except (TypeError, ValueError):
+            fb_val = 0.0
+        if matched_tier is None and fb_val > 0:
+            return fb_val
+        if unit_usd <= 0:
+            return fb_val
         from diabaApp.serializer import format_product_price
         country_name = 'Egypt'
         if currency_name and str(currency_name).strip().upper() != 'USD':
@@ -499,11 +509,10 @@ def order_create(request):
             print("product---->",product)
             shipping_via = product.get('shipping_via')
             variant = product.get('variant')
-            quantity = int(product.get('quantity'))
-            price = float(product.get('price'))
-            product_shipping_price = float(product.get('product_shipping_price', None))
-            if product_shipping_price != None:
-                product_shipping_price = float(product_shipping_price)
+            quantity = int(product.get('quantity') or 1)
+            price = float(product.get('price') or 0)
+            raw_ship = product.get('product_shipping_price')
+            product_shipping_price = float(raw_ship) if raw_ship not in [None, '', 'null'] else None
             # print(variant, 'variantvariantvariant')
             total_price = quantity * price
             # check_cart = models.CartDetail.objects.filter(customer = customer, variant = variant, quantity = quantity).count()
@@ -916,11 +925,10 @@ def order_create_wave_orange(request):
             print("product---->",product)
             shipping_via = product.get('shipping_via')
             variant = product.get('variant')
-            quantity = int(product.get('quantity'))
-            price = float(product.get('price'))
-            product_shipping_price = float(product.get('product_shipping_price', None))
-            if product_shipping_price != None:
-                product_shipping_price = float(product_shipping_price)
+            quantity = int(product.get('quantity') or 1)
+            price = float(product.get('price') or 0)
+            raw_ship = product.get('product_shipping_price')
+            product_shipping_price = float(raw_ship) if raw_ship not in [None, '', 'null'] else None
             total_price = quantity * price
                 
 
@@ -1224,11 +1232,10 @@ def inquiry_order_create(request):
             print("product---->",product)
             shipping_via = product.get('shipping_via')
             variant = product.get('variant')
-            quantity = int(product.get('quantity'))
-            price = float(product.get('price'))
-            product_shipping_price = float(product.get('product_shipping_price', None))
-            if product_shipping_price != None:
-                product_shipping_price = float(product_shipping_price)
+            quantity = int(product.get('quantity') or 1)
+            price = float(product.get('price') or 0)
+            raw_ship = product.get('product_shipping_price')
+            product_shipping_price = float(raw_ship) if raw_ship not in [None, '', 'null'] else None
             total_price = quantity * price
             
             variant_data = models.ProductModelVariant.objects.get(id = variant)
@@ -1508,6 +1515,38 @@ def all_order_list_admin_inquiry(request):
         return HttpResponse(JSONRenderer().render(res), content_type = 'application/json', status=200)
 
 
+def _apply_order_line_price_fallback(product_obj, product_data, order_currency_name=None):
+    """If stored ProductOrderDetail price is 0/empty, resolve actual unit price & total_price."""
+    try:
+        stored_price = float(product_data.get('price') or 0)
+    except (TypeError, ValueError):
+        stored_price = 0.0
+    if stored_price > 0 or not (product_obj.variant or product_obj.product):
+        return product_data
+
+    curr_code = product_obj.currency_name or order_currency_name or 'USD'
+    resolved_unit = 0.0
+    if product_obj.variant:
+        resolved_unit = _resolve_order_line_tier_price(product_obj.variant, product_obj.quantity or 1, 0, curr_code)
+    elif product_obj.product and product_obj.product.price:
+        from diabaApp.serializer import format_product_price
+        c_name = 'Egypt'
+        if str(curr_code).strip().upper() != 'USD':
+            c_obj = models.CountryWithCurrency.objects.filter(currency_code__iexact=str(curr_code).strip()).first()
+            if c_obj and c_obj.country_name:
+                c_name = c_obj.country_name
+        resolved_unit = float(format_product_price(product_obj.product.price, country_name=c_name, as_raw_number=True))
+
+    if resolved_unit and float(resolved_unit) > 0:
+        qty_val = int(product_obj.quantity or 1)
+        is_usd_curr = str(curr_code).strip().upper() == 'USD'
+        unit_fmt = round(float(resolved_unit), 2) if is_usd_curr else round(float(resolved_unit))
+        tot_fmt = round(float(resolved_unit) * qty_val, 2) if is_usd_curr else round(float(resolved_unit) * qty_val)
+        product_data['price'] = str(unit_fmt)
+        product_data['total_price'] = str(tot_fmt)
+    return product_data
+
+
 @csrf_exempt
 def customer_order_list(request):
     if request.method == 'POST':
@@ -1563,9 +1602,10 @@ def customer_order_list(request):
                 order_serializer = OrderDetailDataSerializer(order_data).data
 
                 list_product_data = []
-                get_all_product = models.ProductOrderDetail.objects.filter(order=order_data.id)
+                get_all_product = models.ProductOrderDetail.objects.filter(order=order_data.id).select_related('variant__model__product', 'product')
                 for product in get_all_product:
                     product_data = ProductOrderDetailSerializer(product).data
+                    _apply_order_line_price_fallback(product, product_data, order_data.currency_name)
 
                     review = models.ProductReview.objects.filter(product=product.product).first()
                     review_data = ProductReviewSerializer(review).data if review else ''
@@ -1785,8 +1825,9 @@ def order_detail_admin(request):
         get_all_product = models.ProductOrderDetail.objects.filter(order = order).order_by('-id')
         list_data = []
         for product in get_all_product:
-            product = models.ProductOrderDetail.objects.get(id = product.id)
+            product = models.ProductOrderDetail.objects.select_related('variant__model__product', 'product', 'warehouse').get(id=product.id)
             product_data = ProductOrderDetailSerializer(product).data
+            _apply_order_line_price_fallback(product, product_data, order_data.currency_name)
 
             warehouse_assign = product.warehouse
             if warehouse_assign != None and warehouse_assign != 'null':

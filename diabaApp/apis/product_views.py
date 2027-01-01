@@ -9320,8 +9320,10 @@ def _build_web_product_detail_response(request, product, python_data, auth_custo
                     qty_int = 0
                 total_quantity += qty_int
                 variant_serializer['cart_quantity'] = qty_int
+                variant_serializer['is_in_cart'] = qty_int > 0
             else:
                 variant_serializer['cart_quantity'] = 0
+                variant_serializer['is_in_cart'] = False
             list_variant.append(variant_serializer)
         model_serializer['variants'] = list_variant
         list_model.append(model_serializer)
@@ -9472,9 +9474,21 @@ def _build_web_product_detail_response(request, product, python_data, auth_custo
     data['selected_pricing'] = selected_pricing
     data['inquiry_info'] = inquiry_info
 
+    is_in_cart = total_quantity > 0
+    if not is_in_cart and cart_quantities:
+        for q_val in cart_quantities.values():
+            try:
+                if int(q_val or 0) > 0:
+                    is_in_cart = True
+                    break
+            except (TypeError, ValueError):
+                pass
+    data['is_in_cart'] = is_in_cart
+
     res = {
         'status': True,
         'is_authenticated': bool(auth_customer),
+        'is_in_cart': is_in_cart,
         'is_inquiry': is_inquiry_product,
         'can_add_to_cart': not is_inquiry_product,
         'data': data,

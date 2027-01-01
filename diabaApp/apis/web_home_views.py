@@ -9,7 +9,7 @@ from rest_framework.renderers import JSONRenderer
 
 from diabaApp import models
 from diabaApp.auth_helper import get_authenticated_customer
-from diabaApp.serializer import BannerContentSerializer, CategoryDetailSerializer, WebProductDataSerializer
+from diabaApp.serializer import BannerContentSerializer, CategoryDetailSerializer, IntroBannerSerializer, WebProductDataSerializer
 from diabaApp.utils import resolve_customer_country, track_user_activity
 
 
@@ -102,11 +102,40 @@ def web_home_banners(request):
         banners = banners.filter(banner_type=banner_type)
 
     serializer = BannerContentSerializer(banners, many=True).data
+    intro_obj = models.IntroBanner.objects.all().first()
+    intro_data = IntroBannerSerializer(intro_obj).data if intro_obj else None
     return HttpResponse(
         JSONRenderer().render({
             "status": True,
             "message": "Web banners retrieved successfully",
             "data": serializer,
+            "intro_banner": intro_data,
+        }),
+        content_type="application/json",
+        status=200,
+    )
+
+
+@csrf_exempt
+def web_intro_banner(request):
+    """
+    GET / POST /api/web_intro_banner/
+    Public endpoint returning the fixed IntroBanner for both logged-out and logged-in web users.
+    """
+    if request.method not in ("GET", "POST"):
+        return HttpResponse(
+            JSONRenderer().render({"status": False, "message": "Method not allowed"}),
+            content_type="application/json",
+            status=405,
+        )
+
+    intro_obj = models.IntroBanner.objects.all().first()
+    intro_data = IntroBannerSerializer(intro_obj).data if intro_obj else None
+    return HttpResponse(
+        JSONRenderer().render({
+            "status": True,
+            "message": "Web intro banner retrieved successfully",
+            "data": intro_data,
         }),
         content_type="application/json",
         status=200,

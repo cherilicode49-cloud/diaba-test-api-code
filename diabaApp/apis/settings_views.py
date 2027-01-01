@@ -586,15 +586,20 @@ def intro_banner_update(request):
 
 @csrf_exempt
 def intro_banner_data(request):
-    if request.method == 'POST':
+    if request.method in ('GET', 'POST'):
         project_list = models.IntroBanner.objects.all().first()
-       
-        serialiser = IntroBannerSerializer(project_list).data
+        serialiser = IntroBannerSerializer(project_list).data if project_list else None
         res = {
-            'data':serialiser        
-            }
+            'status': True,
+            'data': serialiser,
+        }
         json_data = JSONRenderer().render(res)
-        return HttpResponse(json_data, content_type= 'application/json', status=200)
+        return HttpResponse(json_data, content_type='application/json', status=200)
+    return HttpResponse(
+        JSONRenderer().render({'status': False, 'message': 'Method not allowed'}),
+        content_type='application/json',
+        status=405,
+    )
 
 
 def parse_semver(version_str):

@@ -657,6 +657,7 @@ urlpatterns = [
     path('api/banner_list_admin/',banner_list_admin, name='banner_list_admin'), #done
     path('api/banner_list_app/',banner_list_app, name='banner_list_app'), #done
     path('api/web_home_banners/', web_home_banners, name='web_home_banners'),
+    path('api/web_intro_banner/', web_intro_banner, name='web_intro_banner'),
     
     ## Container Request  
     path('api/container_request_create/',container_request_create, name='container_request_create'), #done
